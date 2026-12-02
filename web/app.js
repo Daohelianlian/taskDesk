@@ -37,8 +37,19 @@ const manager = () => board?.person.role === 'manager';
 const personName = id => board.people.find(person => person.id === id)?.name || '成员';
 const dateText = date => date ? `${Number(date.slice(5, 7))}月${Number(date.slice(8, 10))}日截止` : '';
 const meta = (...parts) => parts.filter(Boolean).map(e).join(' · ');
-const brand = '<a class="brand" href="#/"><img src="./icons/taskdesk-192.png" alt="">TaskDesk<span>设计部</span></a>';
-const back = '<a class="back" href="#/">‹ 工作台</a>';
+const calendar = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
+const icons = {
+  board: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/>',
+  people: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  right: '<path d="m9 18 6-6-6-6"/>',
+  back: '<path d="m12 19-7-7 7-7m-7 7h14"/>',
+  list: '<path d="M8 6h12M8 12h12M8 18h8M4 6h.01M4 12h.01M4 18h.01"/>',
+  bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9m-8 12a2 2 0 0 0 4 0"/>',
+};
+const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
+const brand = '<a class="brand" href="#/"><img src="./icons/taskdesk-192.png" alt="" width="36" height="36"><span><strong>TaskDesk</strong><small>服装设计部</small></span></a>';
+const back = `<a class="back" href="#/">${icon('back')} 返回工作台</a>`;
 const badge = status => `<span class="status ${status}">${labels[status]}</span>`;
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const onIphone = /iPhone|iPad|iPod/.test(navigator.userAgent);
@@ -150,23 +161,35 @@ async function logout({ remote = true } = {}) {
   if (remote && previous) await request('/session/logout', { method: 'POST', token: previous.token }).catch(() => {});
 }
 
-function entryMarkup() {
-  return `<main class="login">
+function authMarkup(content) {
+  return `<main class="auth">
     ${brand}
-    <section class="panel"><h1>任务工作台</h1>
-      <form id="login">
-        <label class="field">账号<input name="phone" autocomplete="username" maxlength="20" placeholder="手机号或管理员账号" required></label>
-        <label class="field">密码<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
-        <p id="form-error" class="error" role="alert"></p>
-        <button class="primary">登录</button>
-      </form>
-      <p class="meta">手机号账号首次登录用手机号作为密码</p>
-    </section>
+    <div class="auth-form">${content}</div>
+    <div class="auth-visual">
+      <img class="auth-photo" src="./studio-table.jpg" alt="" width="896" height="1120" fetchpriority="high">
+    </div>
   </main>`;
 }
 
+function entryMarkup() {
+  return authMarkup(`<h1>登录工作台</h1>
+      <form id="login">
+        <label class="field">账号<input name="phone" autocomplete="username" maxlength="20" placeholder="手机号或管理员账号" required></label>
+        <div class="field">
+          <label for="login-password">密码</label>
+          <div class="password-input">
+            <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+            <button id="toggle-password" type="button" aria-controls="login-password">显示密码</button>
+          </div>
+        </div>
+        <p id="form-error" class="error" role="alert"></p>
+        <button class="primary">登录</button>
+      </form>
+      <p class="auth-hint"><strong>首次登录</strong><span>手机号账号的初始密码为手机号。</span></p>`);
+}
+
 function passwordMarkup() {
-  return `<main class="login">${brand}<section class="panel">
+  return authMarkup(`
     <h1>设置新密码</h1><p class="meta">修改临时密码后即可进入工作台</p>
     <form id="password">
       <label class="field">当前密码<input name="current" type="password" autocomplete="current-password" required></label>
@@ -174,14 +197,16 @@ function passwordMarkup() {
       <p id="form-error" class="error" role="alert"></p>
       <button class="primary">保存密码</button>
       <button class="plain" id="logout" type="button">换一个账号</button>
-    </form></section></main>`;
+    </form>`);
 }
 
 function taskList(tasks, empty = '暂无任务') {
-  if (!tasks.length) return `<p class="empty">${empty}</p>`;
-  return `<ul class="task-list">${tasks.map(task => `<li><a class="task-row" href="#/task/${e(task.id)}">
-    <span><strong>${e(task.title)}</strong><small>${meta(manager() ? personName(task.assignee) : null, personName(task.creator) + '派单', dateText(task.due))}</small></span>
-    ${badge(task.status)}</a></li>`).join('')}</ul>`;
+  if (!tasks.length) return `<p class="empty task-empty">${icon('list')}${e(empty)}</p>`;
+  return `<div class="list-labels" aria-hidden="true"><span>任务</span><span>截止日期</span><span>状态</span></div>
+    <ul class="task-list">${tasks.map(task => `<li><a class="task-row" href="#/task/${e(task.id)}">
+      <span class="task-name"><strong>${e(task.title)}</strong><small>${meta(manager() ? personName(task.assignee) + '执行' : null, personName(task.creator) + '派单')}</small></span>
+      <span class="task-due">${task.due ? `<time datetime="${e(task.due)}">${e(dateText(task.due))}</time>` : ''}</span>
+      ${badge(task.status)}${icon('right')}</a></li>`).join('')}</ul>`;
 }
 
 function employees() {
@@ -201,21 +226,24 @@ function employeeOptions(value = '', excluded = '') {
 
 function notificationHint() {
   if (board.pushEnabled || !board.pushKey) return '';
-  if (onIphone && !standalone()) return `<div class="notice"><span>添加到主屏幕，接收任务通知</span><a href="#/settings">查看</a></div>`;
-  if (globalThis.Notification?.permission === 'denied') return `<div class="notice"><span>通知已关闭</span><a href="#/settings">设置</a></div>`;
-  return `<div class="notice"><span>接收任务通知</span><button type="button" class="plain" id="enable-push">开启</button></div>`;
+  const hint = onIphone && !standalone() ? ['添加到主屏幕，接收任务通知', '查看']
+    : globalThis.Notification?.permission === 'denied' ? ['通知已关闭', '设置'] : ['接收任务通知'];
+  return `<div class="notice">${icon('bell')}<span>${hint[0]}</span>
+    ${hint[1] ? `<a href="#/settings">${hint[1]}</a>` : '<button type="button" class="plain" id="enable-push">开启</button>'}</div>`;
 }
 
 function boardMarkup() {
   const tasks = board.tasks;
-  const pending = manager() ? tasks.filter(task => task.status === 'review' && task.reviewer === board.person.id)
+  const managing = manager();
+  const pending = managing ? tasks.filter(task => task.status === 'review' && task.reviewer === board.person.id)
     : tasks.filter(task => ['todo', 'returned'].includes(task.status));
-  const blocked = manager() ? tasks.filter(task => task.status === 'blocked' && task.creator === board.person.id) : [];
-  const options = manager() ? [['inbox', '待我确认', pending.length], ['team', '团队任务'], ['all', '全部']]
-    : [['inbox', '待处理', pending.length], ['working', '进行中'], ['all', '全部']];
+  const blocked = managing ? tasks.filter(task => task.status === 'blocked' && task.creator === board.person.id) : [];
+  const working = managing ? [] : tasks.filter(task => ['doing', 'blocked', 'review'].includes(task.status));
+  const options = managing ? [['inbox', '待我确认', pending.length], ['team', '团队任务'], ['all', '全部', tasks.length]]
+    : [['inbox', '待处理', pending.length], ['working', '进行中', working.length], ['all', '全部', tasks.length]];
   let list;
-  if (tab === 'team' && manager()) {
-    const groups = board.groups.map(group => {
+  if (tab === 'team' && managing) {
+    const groups = board.groups.filter(group => !teamGroup || teamGroup === group).map(group => {
       const people = board.people.filter(person => person.role === 'employee' && person.group === group &&
         (person.active || workFor(person.id).length));
       return `<section class="team"><h2>${e(group)}</h2>${people.map(person => `<details>
@@ -223,20 +251,29 @@ function boardMarkup() {
       </details>`).join('') || '<p class="meta">暂无成员</p>'}</section>`;
     });
     list = `<div class="filter"><label for="team-group">部门</label><select id="team-group"><option value="">全部</option>${board.groups.map(group =>
-      `<option${teamGroup === group ? ' selected' : ''}>${e(group)}</option>`).join('')}</select></div>` +
-      groups.filter((_, index) => !teamGroup || teamGroup === board.groups[index]).join('');
+      `<option value="${e(group)}"${teamGroup === group ? ' selected' : ''}>${e(group)}</option>`).join('')}</select></div>` +
+      (groups.join('') || '<p class="empty task-empty">暂无部门</p>');
   } else if (tab === 'all') list = taskList(tasks);
-  else if (tab === 'working' && !manager()) list = taskList(tasks.filter(task => ['doing', 'blocked', 'review'].includes(task.status)));
-  else list = taskList(pending, manager() ? '暂无待确认任务' : '暂无待处理任务') +
-    (blocked.length ? `<h2 class="subhead">待跟进</h2>${taskList(blocked)}` : '');
-  return `<main class="${manager() ? 'with-footer' : ''}">
-    <div class="heading"><h1>${manager() ? '任务工作台' : '我的任务'}</h1>
-      ${manager() ? '<a class="secondary" href="#/people">人员管理</a>' : ''}</div>
+  else if (tab === 'working' && !managing) list = taskList(working, '暂无进行中的任务');
+  else list = taskList(pending, managing ? '暂无待确认任务' : '暂无待处理任务');
+  return `<main class="board ${managing ? 'with-board-footer' : ''}">
+    <div class="board-heading">
+      <div class="board-intro"><p class="board-date">${e(calendar.format(new Date()))}</p>
+        <h1>${managing ? '任务工作台' : '我的任务'}</h1>
+        ${managing ? '<a class="plain mobile-people" href="#/people">人员管理</a>' : ''}
+        ${managing ? `<div class="board-action"><a class="primary" href="#/new">${icon('plus')}新建任务</a></div>` : ''}
+      </div>
+      <img class="board-photo" src="./studio-table.jpg" alt="" width="896" height="1120">
+    </div>
     ${notificationHint()}
-    <nav class="tabs" aria-label="任务列表">${options.map(([id, name, count]) =>
-      `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}${count ? ` <span>${count}</span>` : ''}</button>`).join('')}</nav>
-    ${list}
-    ${manager() ? '<div class="fixed-foot"><a class="primary" href="#/new">＋ 新建任务</a></div>' : ''}
+    <section class="task-section" aria-labelledby="task-list-heading">
+      <h2 id="task-list-heading">任务清单</h2>
+      <nav class="tabs" aria-label="任务范围">${options.map(([id, name, count]) =>
+        `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}${count === undefined ? '' : ` <span>${count}</span>`}</button>`).join('')}</nav>
+      ${list}
+    </section>
+    ${tab === 'inbox' && blocked.length ? `<section class="task-section follow-up" aria-labelledby="follow-up-heading">
+      <h2 id="follow-up-heading">待跟进</h2>${taskList(blocked)}</section>` : ''}
   </main>`;
 }
 
@@ -266,16 +303,16 @@ function workloadMarkup(id) {
 }
 
 function composeMarkup() {
-  return `<main class="with-footer">${back}<h1>新建任务</h1>
-    <form id="new-task" class="compose">
+  return `<main class="page with-footer">${back}<h1>新建任务</h1>
+    <form id="new-task" class="compose panel">
       <label class="field">执行人<select name="assignee" required><option value="">按部门选择员工</option>${employeeOptions(newDraft.assignee)}</select></label>
       <div id="workload">${workloadMarkup(newDraft.assignee)}</div>
-      <label class="field">任务说明<textarea name="description" rows="6" maxlength="2000" placeholder="说清要改哪里、交什么">${e(newDraft.description)}</textarea></label>
+      <label class="field">任务说明<textarea name="description" rows="6" maxlength="2000" placeholder="例如：调整样衣袖口宽度，并提交修改前后的对比照片">${e(newDraft.description)}</textarea></label>
       <label class="field title-field">任务标题<input name="title" maxlength="100" value="${e(newDraft.title)}" placeholder="自动生成，可修改"></label>
       <label class="due">截止日期 <input type="date" name="due" value="${e(newDraft.due)}"></label>
       <div id="picked" class="file-list">${attachmentDraftMarkup(newDraft)}</div>${fileInputs()}
       <p id="form-error" class="error" role="alert"></p>
-      <div class="fixed-foot composer-foot">
+      <div class="composer-foot">
         <p id="voice-status" class="meta" role="status"></p>
         <div class="composer-actions">
           <button class="secondary" id="focus-text" type="button">打字</button>
@@ -317,7 +354,7 @@ function taskActions(task) {
 }
 
 function detailMarkup(task) {
-  if (!task) return `<main>${back}<p class="empty">找不到这项任务</p></main>`;
+  if (!task) return `<main class="page">${back}<h1>找不到这项任务</h1></main>`;
   const latest = task.events.findLast(event => ['submit', 'return', 'approve', 'block', 'reply'].includes(event.kind));
   const history = event => `<li><strong>${actions[event.kind] || '更新任务'}</strong>
     <small class="meta">${meta(personName(event.by), new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(event.at)))}</small>
@@ -326,7 +363,7 @@ function detailMarkup(task) {
     <form id="assign" data-task="${e(task.id)}"><input type="hidden" name="version" value="${task.version}">
     <label class="field">新执行人<select name="assignee" required><option value="">选择在岗员工</option>${employeeOptions('', task.assignee)}</select></label>
     <p class="error" role="alert"></p><button class="secondary">确认转派</button></form></details>` : '';
-  return `<main>${back}<section class="panel task-head"><div class="heading"><h1>${e(task.title)}</h1>${badge(task.status)}</div>
+  return `<main class="page">${back}<section class="panel task-head"><div class="heading"><h1>${e(task.title)}</h1>${badge(task.status)}</div>
     <p class="meta">${meta(personName(task.creator) + '派单', personName(task.assignee) + '执行', dateText(task.due))}</p>
     ${task.reviewer !== task.creator ? `<p class="meta">${e(personName(task.reviewer))}确认</p>` : ''}
     <p class="description">${e(task.description)}</p>${fileMarkup(task, task.attachments)}
@@ -363,7 +400,7 @@ function membersMarkup() {
         <button class="primary" name="kind" value="edit">保存</button><button class="secondary" name="kind" value="reset" formnovalidate>重置密码</button>
         ${person.role === 'employee' ? `<button class="${person.active ? 'danger' : 'secondary'}" name="kind" value="${person.active ? 'disable' : 'enable'}" formnovalidate>${person.active ? '停用' : '启用'}</button>` : ''}
       </div></form></details>`;
-  return `<main>${back}<h1>人员管理</h1>
+  return `<main class="page members">${back}<h1>人员管理</h1>
     <details class="panel" ${list.length ? '' : 'open'}><summary>${board.person.superAdmin ? '新增人员' : '新增员工'}</summary><form id="member-new">
       ${roles.length ? `<label class="field">角色<select name="role"><option value="employee">员工</option>${roles.map(role =>
         `<option value="${e(role.id)}">${e(role.name)}</option>`).join('')}</select></label>` : ''}
@@ -376,7 +413,7 @@ function settingsMarkup() {
   const hint = onIphone && !standalone() ? 'Safari → 分享 → 添加到主屏幕，再打开工作台。'
     : globalThis.Notification?.permission === 'denied' ? '请在系统设置里允许 TaskDesk 通知。'
       : board.pushEnabled ? '通知已开启' : '开启后接收派单与交稿提醒';
-  return `<main>${back}<section class="panel"><h1>账号与通知</h1><p>${e(board.person.name)}</p><p class="meta">${e(hint)}</p>
+  return `<main class="page">${back}<h1>账号与通知</h1><section class="panel"><h2>${e(board.person.name)}</h2><p class="meta">${e(hint)}</p>
     <div class="actions">
       ${board.pushKey && !(onIphone && !standalone()) ? `<button class="secondary" id="${board.pushEnabled ? 'test-push' : 'enable-push'}">${board.pushEnabled ? '测试通知' : '开启通知'}</button>` : ''}
       <button class="secondary" id="logout">退出账号</button>
@@ -385,6 +422,31 @@ function settingsMarkup() {
 
 function currentDraft() {
   return route() === '/new' ? newDraft : actionDraft;
+}
+
+function workspaceMarkup(path, content) {
+  const person = board.person.name;
+  let page = '';
+  if (path.startsWith('/task/')) page = '任务详情';
+  else if (path === '/settings') page = '账号与通知';
+  else if (path === '/new' && manager()) page = '新建任务';
+  else if (path === '/people' && manager()) page = '人员管理';
+  const nav = (href, label, glyph, current) => `<a href="#${href}"${current ? ` aria-current="${current}"` : ''}>${icon(glyph)}${label}</a>`;
+  const boardCurrent = !page ? 'page' : path === '/new' || path.startsWith('/task/') ? 'location' : '';
+  return `<div class="workspace">
+    <aside class="sidebar">${brand}<nav class="side-nav" aria-label="工作区">
+      ${nav('/', '任务工作台', 'board', boardCurrent)}
+      ${manager() ? nav('/people', '人员管理', 'people', path === '/people' ? 'page' : '') : ''}
+      ${nav('/settings', '账号与通知', 'bell', path === '/settings' ? 'page' : '')}
+    </nav></aside>
+    <div class="workspace-body"><header class="top">
+      <div class="top-brand">${brand}</div>
+      <div class="breadcrumbs">${page ? `<a href="#/">工作台</a>${icon('right')}<span>${page}</span>` : '<span>工作台</span>'}</div>
+      <a class="person" href="#/settings" aria-label="${e(person)}，账号与通知">
+        <span class="avatar" aria-hidden="true">${e([...person][0])}</span><span class="person-name">${e(person)}</span>${icon('right')}
+      </a>
+    </header>${content}</div>
+  </div>`;
 }
 
 function showRoute() {
@@ -403,12 +465,13 @@ function showRoute() {
   else if (!board) root.innerHTML = '<p class="loading">正在打开工作台…</p>';
   else if (board.person.mustChange) root.innerHTML = passwordMarkup();
   else {
-    let content = boardMarkup();
+    let content;
     if (path === '/new' && manager()) content = composeMarkup();
-    else if (path === '/people' && manager()) content = members ? membersMarkup() : `<main>${back}<p class="loading">正在读取人员…</p></main>`;
+    else if (path === '/people' && manager()) content = members ? membersMarkup() : `<main class="page">${back}<h1>人员管理</h1><p class="loading">正在读取人员…</p></main>`;
     else if (path === '/settings') content = settingsMarkup();
     else if (path.startsWith('/task/')) content = detailMarkup(board.tasks.find(task => task.id === path.slice(6)));
-    root.innerHTML = `<header class="top">${brand}<a class="person" href="#/settings">${e(board.person.name)}</a></header>${content}`;
+    else content = boardMarkup();
+    root.innerHTML = workspaceMarkup(path, content);
   }
 }
 
@@ -604,6 +667,7 @@ root.addEventListener('change', event => {
   } else if (field.id === 'team-group') {
     teamGroup = field.value;
     showRoute();
+    root.querySelector('#team-group')?.focus({ preventScroll: true });
   } else if (field.name === 'role' && field.form?.id === 'member-new') {
     const department = field.form.querySelector('.department-field');
     const input = department.querySelector('input');
@@ -664,6 +728,13 @@ root.addEventListener('click', async event => {
   }
   const button = event.target.closest('button');
   if (!button) return;
+  if (button.id === 'toggle-password') {
+    const input = button.form.elements.password;
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    button.textContent = show ? '隐藏密码' : '显示密码';
+    return;
+  }
   if (button.dataset.department) {
     const field = button.closest('.department-field');
     const input = field.querySelector('[name="group"]');
@@ -674,7 +745,11 @@ root.addEventListener('click', async event => {
   }
   const { tab: selected, picker: target, remove, file, transcribe: voice } = button.dataset;
   try {
-    if (selected) { tab = selected; showRoute(); }
+    if (selected && selected !== tab) {
+      tab = selected;
+      showRoute();
+      root.querySelector('.tabs [aria-pressed="true"]')?.focus({ preventScroll: true });
+    }
     if (target) root.querySelector('#' + target)?.click();
     if (remove !== undefined) { currentDraft().files.splice(Number(remove), 1); showFiles(); }
     if (voice !== undefined) await transcribe(currentDraft().files[Number(voice)]);

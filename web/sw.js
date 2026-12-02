@@ -1,7 +1,10 @@
 const scope = new URL(self.registration.scope);
 const shell = new URL('./', scope).href;
-const cacheName = 'taskdesk-shell-v3';
-const assets = ['./', './index.html', './styles.css', './app.js', './lossless.js', './manifest.webmanifest', './icons/taskdesk-192.png', './icons/taskdesk-512.png'];
+const cacheName = 'taskdesk-shell-v5';
+const assets = [
+  './', './index.html', './styles.css', './app.js', './lossless.js', './manifest.webmanifest',
+  './studio-table.jpg', './icons/taskdesk-192.png', './icons/taskdesk-512.png',
+];
 const bindingCache = 'taskdesk-device-v1';
 const bindingAddress = new URL('./_device', scope).href;
 const api = scope.origin === 'https://web-j.escnsoft.com' ? 'https://api-erpapp.escnsoft.com/taskdesk' : '/taskdesk-api';
