@@ -17,9 +17,20 @@ import { optimizeImage } from '../web/lossless.js';
 const root = new URL('../', import.meta.url);
 const directory = await mkdtemp(join(tmpdir(), 'taskdesk-smoke-'));
 const phones = { admin: 'admin', owner: '13900001001', lead: '13900001002', lin: '13900001003', zhou: '13900001004' };
-const password = 'test-new-secret';
+const password = '246810';
 const adminInitial = 'boot2026';
 const device = randomUUID();
+const demoAssignee = { id: 'designer', name: '小林', role: 'employee', group: '羽绒组', active: false, revision: 2 };
+const archiveDate = index => new Date(Date.now() - 86400000 - index * 1000).toISOString();
+const recentTrash = Array.from({ length: 101 }, (_, index) => ({
+  id: `archived-${index}`, title: '回收站测试任务', assignee: demoAssignee.id, creator: 'owner', reviewer: 'owner',
+  status: 'done', version: 2, updatedAt: archiveDate(index), deletedAt: archiveDate(index), attachments: [], events: [],
+}));
+const oldTrash = { ...recentTrash[0], id: 'archived-old', deletedAt: new Date(Date.now() - 120 * 86400000).toISOString() };
+await writeFile(join(directory, 'store.json'), JSON.stringify({
+  tasks: Object.fromEntries([...recentTrash, oldTrash].map(task => [task.id, task])),
+  accounts: { [demoAssignee.id]: { ...demoAssignee, deletedAt: archiveDate(0) } },
+}));
 let lastAsr;
 const asr = createServer(async (req, res) => {
   const parts = [];
@@ -62,12 +73,13 @@ async function login(person, secret = password, currentDevice = randomUUID(), us
   sessions.set(person, value);
   return value;
 }
-async function firstLogin(person, initial = phones[person]) {
+async function firstLogin(person, initial = phones[person], newPassword = password) {
   const start = await login(person, initial);
   assert.equal(start.person.mustChange, true);
   assert.deepEqual((await request('/board', { person })).tasks, []);
-  await post('/session/password', person, { current: phones[person], password: phones[person] }, 400);
-  const ready = await post('/session/password', person, { current: initial, password });
+  const tooShort = await post('/session/password', person, { password: '12345' }, 400);
+  assert.equal(tooShort.error, '新密码至少需要 6 个字符');
+  const ready = await post('/session/password', person, { password: newPassword });
   await request('/board', { token: start.token, status: 401 });
   sessions.set(person, ready);
   assert.equal(ready.person.mustChange, false);
@@ -94,13 +106,18 @@ try {
   });
   assert.equal((await request('/health')).asr, true);
   await request('/board', { status: 401 });
-  assert.equal(await firstLogin('admin', adminInitial), 'admin');
+  await post('/session/password', undefined, { password }, 401);
+  const longPassword = 'a'.repeat(32 * 1024 - 48);
+  assert.equal(await firstLogin('admin', adminInitial, longPassword), 'admin');
+  await login('admin', longPassword);
   assert.equal(sessions.get('admin').person.superAdmin, true);
   assert.deepEqual((await request('/accounts', { person: 'admin' })).roles.map(role => role.id), ['owner', 'lead']);
   await post('/accounts', 'admin', { role: 'owner', name: '老板娘', phone: phones.owner }, 201);
   await post('/accounts', 'admin', { role: 'lead', name: '设计负责人', phone: phones.lead }, 201);
   assert.equal((await request('/accounts', { person: 'admin' })).roles.length, 0);
   await firstLogin('owner');
+  const missingCurrent = await post('/session/password', 'owner', { password }, 400);
+  assert.equal(missingCurrent.error, '当前密码有误');
   await firstLogin('lead');
   await post('/accounts', 'owner', { role: 'lead', name: '另一个负责人', phone: '13900001005' }, 403);
   assert.deepEqual((await request('/accounts', { person: 'owner' })).groups, []);
@@ -109,7 +126,8 @@ try {
   assert.equal(reused.person.group, '设计 Lab');
   assert.deepEqual((await request('/accounts', { person: 'lead' })).groups, ['设计 Lab']);
   await post('/accounts', 'owner', { name: '同名员工', group: '针织组', phone: phones.lin }, 409);
-  const lin = await firstLogin('lin');
+  const lin = await firstLogin('lin', phones.lin, phones.lin);
+  assert.equal((await login('lin', phones.lin)).person.mustChange, false);
   const zhou = await firstLogin('zhou');
   await request('/accounts', { person: 'lin', status: 403 });
   await post('/accounts/' + zhou, 'lead', { kind: 'edit', name: '小周', phone: phones.zhou, group: '针织组' });
@@ -159,7 +177,42 @@ try {
   await request('/push/active/' + zhouMobile.binding, { status: 404 });
   await request('/board', { person: 'zhou', status: 401 });
   await post('/session', undefined, { phone: phones.zhou, password, device: randomUUID() }, 401);
-  assert.equal((await login('zhou', phones.zhou)).person.mustChange, true);
+  const zhouPassword = phones.zhou + '8';
+  await firstLogin('zhou', phones.zhou, zhouPassword);
+  assert.equal((await login('zhou', zhouPassword)).person.mustChange, false);
+
+  const trash = person => request('/tasks/trash', { person });
+  const visibility = (person, id, kind, status = 204) => post(`/tasks/${id}/${kind}`, person, undefined, status);
+  await request('/tasks/trash', { person: 'zhou', status: 403 });
+  await visibility('zhou', other.id, 'delete', 403);
+  await visibility('zhou', other.id, 'restore', 403);
+  await visibility('lead', task.id, 'delete');
+  await visibility('lead', task.id, 'delete');
+  await visibility('owner', other.id, 'delete');
+  const deleted = await trash('admin');
+  assert.equal(deleted.tasks.length, 100);
+  assert.deepEqual(deleted.tasks.slice(2).map(item => item.id), recentTrash.slice(0, 98).map(item => item.id));
+  assert.equal(deleted.tasks.find(item => item.id === task.id).deletedBy, 'lead');
+  assert.deepEqual(deleted.archivedPeople, [{ id: demoAssignee.id, name: demoAssignee.name }]);
+  assert.deepEqual((await request('/board', { person: 'owner' })).tasks, []);
+  assert.equal((await request('/board', { person: 'zhou' })).badge, 0);
+  await login('lin', phones.lin);
+  await request(fileUrl, { person: 'lin', status: 404 });
+  assert.deepEqual(await request(fileUrl, { person: 'lead' }), picture);
+  await step('owner', 'approve', 8, '', 404);
+  await post('/tasks', 'owner', create, 409);
+  await visibility('admin', task.id, 'restore');
+  await visibility('lead', other.id, 'restore');
+  const restored = (await request('/board', { person: 'lin' })).tasks.find(item => item.id === task.id);
+  assert.equal(restored.status, 'done');
+  assert.deepEqual(restored.attachments, task.attachments);
+  assert.equal(restored.events.at(-1).kind, 'approve');
+  assert.deepEqual(await request(fileUrl, { person: 'lin' }), picture);
+  await visibility('admin', other.id, 'delete');
+  await visibility('owner', other.id, 'restore');
+  for (const item of recentTrash.slice(0, 2)) await visibility('admin', item.id, 'restore');
+  assert.deepEqual((await trash('admin')).tasks.map(item => item.id), recentTrash.slice(2).map(item => item.id));
+  assert.equal((await request('/accounts', { person: 'admin' })).people.some(item => item.id === demoAssignee.id), false);
 
   const speech = new FormData();
   speech.set('audio', new Blob(['fixture M4A'], { type: 'audio/mp4' }), 'fixture.m4a');
@@ -205,7 +258,7 @@ try {
   await verifyCompression(picture);
   await verifyQiniu();
   await verifyQiniuPublic(picture);
-  console.log('通过：部门自定义和去重、忘记密码重置、手机与 PC 共存、同端挤下线、派单验收、通知隔离和七牛附件。');
+  console.log('通过：部门管理、密码重置、设备会话、派单验收、回收站权限与恢复、通知隔离和七牛附件。');
 } finally {
   if (child.exitCode === null) {
     child.kill();

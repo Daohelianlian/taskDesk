@@ -9,6 +9,8 @@ export const people = [
   { id: 'designer2', name: '小周', role: 'employee', group: '四季组' },
 ];
 
+const taskDeletedAt = "NULLIF(JSON_UNQUOTE(JSON_EXTRACT(data, '$.deletedAt')), 'null')";
+
 function seed() {
   const now = new Date().toISOString();
   const date = offset => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
@@ -67,10 +69,9 @@ async function mysqlStore(env) {
   return {
     type: 'mysql',
     ping: () => pool.query('SELECT 1'),
-    async list() {
-      const [rows] = await pool.query('SELECT data FROM tasks');
-      return rows.map(row => json(row.data));
-    },
+    list: () => rows(`SELECT data FROM tasks WHERE ${taskDeletedAt} IS NULL`),
+    listDeleted: (since, limit) => rows(`SELECT data FROM tasks WHERE ${taskDeletedAt} >= ?
+      ORDER BY ${taskDeletedAt} DESC, id DESC LIMIT ?`, [since, limit]),
     async get(id) {
       const [rows] = await pool.execute('SELECT data FROM tasks WHERE id = ?', [id]);
       return rows.length ? json(rows[0].data) : undefined;
@@ -160,7 +161,9 @@ async function fileStore(directory, demo) {
   }
   return {
     type: 'file', ping: async () => {},
-    list: async () => Object.values(state.tasks),
+    list: async () => Object.values(state.tasks).filter(task => !task.deletedAt),
+    listDeleted: async (since, limit) => Object.values(state.tasks).filter(task => task.deletedAt >= since)
+      .sort((left, right) => right.deletedAt.localeCompare(left.deletedAt) || right.id.localeCompare(left.id)).slice(0, limit),
     get: async id => state.tasks[id],
     insert: task => update(next => { next.tasks[task.id] = task; }),
     save: task => update(next => {

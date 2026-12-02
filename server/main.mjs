@@ -29,7 +29,8 @@ const badgeFor = (tasks, id) => tasks.filter(task => requiresAction(task, id)).l
 const text = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const fail = (status, message) => Object.assign(new Error(message), { status, public: true });
-const isAppropriateAssignee = account => account?.role === 'employee' && (account.active || env.TASKDESK_ENABLE_DEMO === '1' && !account.phone);
+const isAppropriateAssignee = account => account?.role === 'employee' && !account.deletedAt &&
+  (account.active || env.TASKDESK_ENABLE_DEMO === '1' && !account.phone);
 
 app.use((req, res, next) => {
   res.set('X-Content-Type-Options', 'nosniff');
@@ -46,6 +47,8 @@ api.use((req, res, next) => {
   res.set('Cache-Control', 'no-store');
   next();
 });
+// 登录请求还携带账号和设备信息，需容纳改密接口接收的密码。
+api.post('/session', express.json({ limit: '33kb' }));
 api.use(express.json({ limit: '32kb' }));
 api.get('/health', async (req, res) => {
   await store.ping();
@@ -63,10 +66,10 @@ api.get('/board', async (req, res) => {
   for (const task of tasks) {
     [task.assignee, task.creator, task.reviewer, ...task.events.map(event => event.by)].forEach(id => relevant.add(id));
   }
-  const visible = (await store.accounts()).filter(item => person.role === 'manager' || relevant.has(item.id));
+  const visible = (await store.accounts()).filter(item => relevant.has(item.id) || (person.role === 'manager' && !item.deletedAt));
   const names = departments(visible);
-  const people = visible.map(item => ({ ...publicPerson(item), group: names.get(departmentKey(item.group)) || item.group,
-    active: req.session.demo && !item.phone ? true : item.active }));
+  const people = visible.map(item => ({ ...publicPerson(item), group: item.deletedAt ? '' : names.get(departmentKey(item.group)) || item.group,
+    active: !item.deletedAt && (item.active || (req.session.demo && !item.phone)) }));
   const bound = (await store.subscriptions(person.id)).some(subscription => subscription.binding === req.session.id);
   res.json({ person, binding: req.session.id, client: req.session.client, people, groups: [...names.values()],
     badge: badgeFor(tasks, person.id), pushKey: push.publicKey, pushEnabled: bound, tasks });
@@ -81,6 +84,49 @@ function notify(person, title, task) {
 async function requireSession(req) {
   if (!await activeSession(req.session.token)) throw fail(401, '请重新登录工作台');
 }
+
+function requireTaskManager(req, res, next) {
+  if (req.person.role !== 'manager') return res.status(403).json({ error: '当前账号没有任务管理权限' });
+  next();
+}
+
+function trashCutoff() {
+  const date = new Date();
+  const month = date.getUTCMonth() - 3;
+  const day = date.getUTCDate();
+  date.setUTCMonth(month + 1, 0);
+  date.setUTCDate(Math.min(day, date.getUTCDate()));
+  return date.toISOString();
+}
+
+api.get('/tasks/trash', requireTaskManager, async (req, res) => {
+  const tasks = await store.listDeleted(trashCutoff(), 100);
+  const archivedPeople = (await store.accounts()).filter(person => person.deletedAt).map(({ id, name }) => ({ id, name }));
+  res.json({ tasks, archivedPeople });
+});
+
+async function setTaskDeleted(req, res, deleting) {
+  await mutate(async () => {
+    await requireSession(req);
+    const previous = await store.get(req.params.id);
+    if (!previous) throw fail(404, '未找到任务');
+    if (Boolean(previous.deletedAt) === deleting) return;
+    const task = { ...previous, version: previous.version + 1 };
+    if (deleting) {
+      task.deletedAt = new Date().toISOString();
+      task.deletedBy = req.person.id;
+    } else {
+      delete task.deletedAt;
+      delete task.deletedBy;
+      task.updatedAt = new Date().toISOString();
+    }
+    if (!await store.save(task)) throw fail(409, '任务已更新，请刷新后重试');
+  });
+  res.sendStatus(204);
+}
+
+api.post('/tasks/:id/delete', requireTaskManager, (req, res) => setTaskDeleted(req, res, true));
+api.post('/tasks/:id/restore', requireTaskManager, (req, res) => setTaskDeleted(req, res, false));
 
 api.post('/tasks', (req, res, next) => {
   if (req.person.role !== 'manager') return res.status(403).json({ error: '当前身份不能派单' });
@@ -101,7 +147,7 @@ api.post('/tasks', (req, res, next) => {
     const existing = await store.get(id);
     if (existing) {
       await media.discard(req);
-      if (existing.creator !== req.person.id) throw fail(409, '请重新新建任务');
+      if (existing.deletedAt || existing.creator !== req.person.id) throw fail(409, '请重新新建任务');
       return res.json({ task: existing });
     }
     if (!isAppropriateAssignee(await store.account(assignee))) throw fail(400, '请选择在岗员工');
@@ -122,7 +168,7 @@ api.post('/tasks', (req, res, next) => {
     });
     if (saved.existing) {
       await media.discard(req);
-      if (saved.existing.creator !== req.person.id) throw fail(409, '请重新新建任务');
+      if (saved.existing.deletedAt || saved.existing.creator !== req.person.id) throw fail(409, '请重新新建任务');
       return res.json({ task: saved.existing });
     }
   } catch (error) {
@@ -145,7 +191,7 @@ const transitions = {
 };
 
 function validateAction(task, person, version, action) {
-  if (!task || !canRead(task, person)) throw fail(404, '未找到任务');
+  if (!task || task.deletedAt || !canRead(task, person)) throw fail(404, '未找到任务');
   if (!action?.from.includes(task.status) || task.version !== version) throw fail(409, '任务已更新，请刷新后重试');
   if (action.actor === 'manager' ? person.role !== 'manager' : task[action.actor] !== person.id) {
     throw fail(403, '当前账号不能操作这项任务');
@@ -191,7 +237,9 @@ api.post('/tasks/:id/actions', media.upload, async (req, res, next) => {
 
 api.get('/tasks/:id/files/:fileId', async (req, res) => {
   const task = await store.get(req.params.id);
-  if (!task || !canRead(task, req.person)) return res.status(404).json({ error: '找不到附件' });
+  if (!task || !canRead(task, req.person) || (task.deletedAt && req.person.role !== 'manager')) {
+    return res.status(404).json({ error: '找不到附件' });
+  }
   const file = [...task.attachments, ...task.events.flatMap(event => event.attachments)].find(item => item.id === req.params.fileId);
   if (!file) return res.status(404).json({ error: '找不到附件' });
   return media.deliver(file, req, res);

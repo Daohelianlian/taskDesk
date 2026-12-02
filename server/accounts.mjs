@@ -7,7 +7,7 @@ const derive = promisify(scrypt);
 const tokenHash = token => createHash('sha256').update(token).digest('hex');
 const phoneNumber = value => typeof value === 'string' ? value.trim().replace(/[ -]/g, '') : '';
 const validPhone = value => /^\+?\d{8,15}$/.test(value);
-const validPassword = value => typeof value === 'string' && value.length >= 10 && value.length <= 128;
+const validPassword = value => typeof value === 'string' && value.length >= 6;
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const fallbackSalt = randomBytes(16).toString('hex');
 const departmentName = value => typeof value === 'string' ? value.normalize('NFKC').trim().replace(/\s+/gu, ' ') : '';
@@ -17,7 +17,7 @@ const managerSlots = people.filter(person => person.role === 'manager');
 
 export function departments(people) {
   const entries = new Map();
-  const names = people.filter(person => person.role === 'employee').map(person => departmentName(person.group))
+  const names = people.filter(person => person.role === 'employee' && !person.deletedAt).map(person => departmentName(person.group))
     .filter(validDepartment).sort((left, right) => left.localeCompare(right, 'zh-CN'));
   for (const name of names) {
     const key = departmentKey(name);
@@ -37,7 +37,7 @@ async function passwordHash(password, salt = randomBytes(16).toString('hex')) {
 }
 
 async function passwordMatches(password, stored) {
-  if (typeof password !== 'string' || password.length > 128) return false;
+  if (typeof password !== 'string') return false;
   const candidate = await passwordHash(password, stored?.split(':')[0] || fallbackSalt);
   return Boolean(stored) && timingSafeEqual(Buffer.from(stored), Buffer.from(candidate));
 }
@@ -70,7 +70,7 @@ export async function initializeAccounts(store, env) {
       throw new Error(key + ' 的手机号或密码配置有误');
     }
     const existing = await store.account(person.id);
-    if (existing?.passwordHash || (existing && !phone)) continue;
+    if (existing?.deletedAt || existing?.passwordHash || (existing && !phone)) continue;
     if (!phone && person.role === 'employee' && env.TASKDESK_ENABLE_DEMO !== '1' && !existingEmployees.has(person.id)) continue;
     const account = { ...person, phone, active: Boolean(phone), revision: 1, mustChange: Boolean(phone) };
     if (phone) account.passwordHash = await passwordHash(password);
@@ -101,6 +101,7 @@ export function installAccounts(api, store, env, mutate) {
   async function resolveSession(session) {
     if (!session || session.expires <= Date.now()) return;
     const person = await store.account(session.person);
+    if (person?.deletedAt) return;
     // 改密、重置和停用会更新账号版本，使两端的旧会话失效。
     if (person?.active && person.revision === session.revision) return { session, person };
     if (env.TASKDESK_ENABLE_DEMO === '1' && session.demo && person?.revision === session.revision) return { session, person };
@@ -127,12 +128,12 @@ export function installAccounts(api, store, env, mutate) {
       req.body?.code === env.TASKDESK_DEMO_CODE && people.some(person => person.id === req.body?.person);
     const id = demo ? req.body.person : loginName.toLowerCase() === 'admin' ? 'admin' : undefined;
     const account = id ? await store.account(id) : await store.accountByPhone(phone || 'invalid');
-    if (!demo && (!await passwordMatches(req.body?.password, account?.passwordHash) || !account.active)) {
+    if (account?.deletedAt || (!demo && (!await passwordMatches(req.body?.password, account?.passwordHash) || !account.active))) {
       return res.status(401).json({ error: '账号或密码有误' });
     }
     await mutate(async () => {
       const current = await store.account(account.id);
-      if (!current || current.revision !== account.revision || (!current.active && !demo)) {
+      if (!current || current.deletedAt || current.revision !== account.revision || (!current.active && !demo)) {
         return res.status(401).json({ error: '请使用最新手机号和密码登录' });
       }
       const login = newSession(current, device.toLowerCase(), clientType(req), demo);
@@ -157,10 +158,11 @@ export function installAccounts(api, store, env, mutate) {
 
   api.post('/session/password', async (req, res) => {
     const password = req.body?.password;
-    if (!validPassword(password) || password === req.person.phone || password === req.body?.current) {
-      return res.status(400).json({ error: '新密码须为 10 至 128 个字符，并与当前密码和手机号不同' });
+    if (!validPassword(password)) return res.status(400).json({ error: '新密码至少需要 6 个字符' });
+    const needsCurrent = !req.person.mustChange || req.session.demo;
+    if (needsCurrent && !await passwordMatches(req.body?.current, req.person.passwordHash)) {
+      return res.status(400).json({ error: '当前密码有误' });
     }
-    if (!await passwordMatches(req.body?.current, req.person.passwordHash)) return res.status(400).json({ error: '当前密码有误' });
     const hashed = await passwordHash(password);
     await mutate(async () => {
       const current = await activeSession(req.session.token);
@@ -185,8 +187,8 @@ export function installAccounts(api, store, env, mutate) {
 
   api.get('/accounts', manager, async (req, res) => {
     const accounts = await store.accounts();
-    const people = accounts.filter(person => person.role === 'employee' ||
-      (req.person.superAdmin && person.role === 'manager' && !person.superAdmin && person.phone));
+    const people = accounts.filter(person => !person.deletedAt && (person.role === 'employee' ||
+      (req.person.superAdmin && person.role === 'manager' && !person.superAdmin && person.phone)));
     const names = departments(people);
     const roles = req.person.superAdmin ? managerSlots.filter(slot => !accounts.some(person => person.id === slot.id && person.phone))
       .map(({ id, name }) => ({ id, name })) : [];
@@ -227,7 +229,7 @@ export function installAccounts(api, store, env, mutate) {
     await mutate(async () => {
       if (!await activeSession(req.session.token)) return res.status(401).json({ error: '请重新登录工作台' });
       const account = await store.account(req.params.id);
-      if (!account || account.superAdmin || (account.role === 'manager' && !req.person.superAdmin)) {
+      if (!account || account.deletedAt || account.superAdmin || (account.role === 'manager' && !req.person.superAdmin)) {
         return res.status(404).json({ error: '找不到该人员' });
       }
       const employee = account.role === 'employee';

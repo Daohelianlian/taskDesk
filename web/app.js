@@ -14,6 +14,7 @@ const draft = () => ({ files: [], id: crypto.randomUUID() });
 let session = readSession();
 let board;
 let members;
+let trash;
 let tab = 'inbox';
 let teamGroup = '';
 let newDraft = draft();
@@ -32,12 +33,15 @@ function readSession() {
 const escapeMap = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const e = value => String(value ?? '').replace(/[&<>"']/g, character => escapeMap[character]);
 const route = () => location.hash.slice(1) || '/';
+const isTrashRoute = path => path === '/trash' || path?.startsWith('/trash/');
 const ipad = /Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1;
 const manager = () => board?.person.role === 'manager';
-const personName = id => board.people.find(person => person.id === id)?.name || '成员';
+const personName = id => board.people.find(person => person.id === id)?.name ||
+  trash?.archivedPeople.find(person => person.id === id)?.name || '成员';
 const dateText = date => date ? `${Number(date.slice(5, 7))}月${Number(date.slice(8, 10))}日截止` : '';
 const meta = (...parts) => parts.filter(Boolean).map(e).join(' · ');
 const calendar = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
+const deletedTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 const icons = {
   board: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/>',
   people: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/>',
@@ -50,6 +54,7 @@ const icons = {
 const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
 const brand = '<a class="brand" href="#/"><img src="./icons/taskdesk-192.png" alt="" width="36" height="36"><span><strong>TaskDesk</strong><small>服装设计部</small></span></a>';
 const back = `<a class="back" href="#/">${icon('back')} 返回工作台</a>`;
+const backToTrash = `<a class="back" href="#/trash">${icon('back')} 返回回收站</a>`;
 const badge = status => `<span class="status ${status}">${labels[status]}</span>`;
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const onIphone = /iPhone|iPad|iPod/.test(navigator.userAgent);
@@ -135,6 +140,7 @@ function useSession(next, persist = true, expected) {
     session = next;
     board = undefined;
     members = undefined;
+    trash = undefined;
     tab = 'inbox';
     teamGroup = '';
     newDraft = draft();
@@ -178,7 +184,7 @@ function entryMarkup() {
         <div class="field">
           <label for="login-password">密码</label>
           <div class="password-input">
-            <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+            <input id="login-password" name="password" type="password" autocomplete="current-password" required>
             <button id="toggle-password" type="button" aria-controls="login-password">显示密码</button>
           </div>
         </div>
@@ -190,23 +196,26 @@ function entryMarkup() {
 
 function passwordMarkup() {
   return authMarkup(`
-    <h1>设置新密码</h1><p class="meta">修改临时密码后即可进入工作台</p>
+    <h1>设置新密码</h1><p class="meta">设置好密码后即可进入工作台</p>
     <form id="password">
-      <label class="field">当前密码<input name="current" type="password" autocomplete="current-password" required></label>
-      <label class="field">新密码<input name="password" type="password" autocomplete="new-password" minlength="10" maxlength="128" required placeholder="至少 10 个字符"></label>
+      <label class="field">新密码<input name="password" type="password" autocomplete="new-password" minlength="6" required placeholder="至少 6 个字符"></label>
+      <label class="field">确认密码<input name="confirmation" type="password" autocomplete="new-password" required placeholder="再次输入新密码"></label>
       <p id="form-error" class="error" role="alert"></p>
       <button class="primary">保存密码</button>
       <button class="plain" id="logout" type="button">换一个账号</button>
     </form>`);
 }
 
-function taskList(tasks, empty = '暂无任务') {
+function taskList(tasks, empty = '暂无任务', inTrash = false) {
   if (!tasks.length) return `<p class="empty task-empty">${icon('list')}${e(empty)}</p>`;
-  return `<div class="list-labels" aria-hidden="true"><span>任务</span><span>截止日期</span><span>状态</span></div>
-    <ul class="task-list">${tasks.map(task => `<li><a class="task-row" href="#/task/${e(task.id)}">
+  return `<div class="list-labels" aria-hidden="true"><span>任务</span><span>${inTrash ? '删除时间' : '截止日期'}</span><span>状态</span></div>
+    <ul class="task-list">${tasks.map(task => {
+      const date = inTrash ? task.deletedAt : task.due;
+      return `<li><a class="task-row" href="#/${inTrash ? 'trash' : 'task'}/${e(task.id)}">
       <span class="task-name"><strong>${e(task.title)}</strong><small>${meta(manager() ? personName(task.assignee) + '执行' : null, personName(task.creator) + '派单')}</small></span>
-      <span class="task-due">${task.due ? `<time datetime="${e(task.due)}">${e(dateText(task.due))}</time>` : ''}</span>
-      ${badge(task.status)}${icon('right')}</a></li>`).join('')}</ul>`;
+      <span class="task-due">${date ? `<time datetime="${e(date)}">${e(inTrash ? deletedTime.format(new Date(date)) : dateText(date))}</time>` : ''}</span>
+      ${badge(task.status)}${icon('right')}</a></li>`;
+    }).join('')}</ul>`;
 }
 
 function employees() {
@@ -232,35 +241,45 @@ function notificationHint() {
     ${hint[1] ? `<a href="#/settings">${hint[1]}</a>` : '<button type="button" class="plain" id="enable-push">开启</button>'}</div>`;
 }
 
-function boardMarkup() {
+function teamTaskList() {
+  const groups = board.groups.filter(group => !teamGroup || teamGroup === group).map(group => {
+    const people = board.people.filter(person => person.role === 'employee' && person.group === group &&
+      (person.active || workFor(person.id).length));
+    return `<section class="team"><h2>${e(group)}</h2>${people.map(person => `<details>
+      <summary>${e(person.name)} <span class="meta">${workFor(person.id).length} 项未完成</span></summary>${taskList(workFor(person.id))}
+    </details>`).join('') || '<p class="meta">暂无成员</p>'}</section>`;
+  });
+  return groups.join('') || '<p class="empty task-empty">暂无部门</p>';
+}
+
+function boardTaskView() {
   const tasks = board.tasks;
   const managing = manager();
   const pending = managing ? tasks.filter(task => task.status === 'review' && task.reviewer === board.person.id)
     : tasks.filter(task => ['todo', 'returned'].includes(task.status));
-  const blocked = managing ? tasks.filter(task => task.status === 'blocked' && task.creator === board.person.id) : [];
   const working = managing ? [] : tasks.filter(task => ['doing', 'blocked', 'review'].includes(task.status));
   const options = managing ? [['inbox', '待我确认', pending.length], ['team', '团队任务'], ['all', '全部', tasks.length]]
     : [['inbox', '待处理', pending.length], ['working', '进行中', working.length], ['all', '全部', tasks.length]];
   let list;
   if (tab === 'team' && managing) {
-    const groups = board.groups.filter(group => !teamGroup || teamGroup === group).map(group => {
-      const people = board.people.filter(person => person.role === 'employee' && person.group === group &&
-        (person.active || workFor(person.id).length));
-      return `<section class="team"><h2>${e(group)}</h2>${people.map(person => `<details>
-        <summary>${e(person.name)} <span class="meta">${workFor(person.id).length} 项未完成</span></summary>${taskList(workFor(person.id))}
-      </details>`).join('') || '<p class="meta">暂无成员</p>'}</section>`;
-    });
     list = `<div class="filter"><label for="team-group">部门</label><select id="team-group"><option value="">全部</option>${board.groups.map(group =>
-      `<option value="${e(group)}"${teamGroup === group ? ' selected' : ''}>${e(group)}</option>`).join('')}</select></div>` +
-      (groups.join('') || '<p class="empty task-empty">暂无部门</p>');
+      `<option value="${e(group)}"${teamGroup === group ? ' selected' : ''}>${e(group)}</option>`).join('')}</select></div>
+      <div id="team-task-list">${teamTaskList()}</div>`;
   } else if (tab === 'all') list = taskList(tasks);
   else if (tab === 'working' && !managing) list = taskList(working, '暂无进行中的任务');
   else list = taskList(pending, managing ? '暂无待确认任务' : '暂无待处理任务');
+  return { options, list };
+}
+
+function boardMarkup() {
+  const managing = manager();
+  const { options, list } = boardTaskView();
+  const blocked = managing ? board.tasks.filter(task => task.status === 'blocked' && task.creator === board.person.id) : [];
   return `<main class="board ${managing ? 'with-board-footer' : ''}">
     <div class="board-heading">
       <div class="board-intro"><p class="board-date">${e(calendar.format(new Date()))}</p>
         <h1>${managing ? '任务工作台' : '我的任务'}</h1>
-        ${managing ? '<a class="plain mobile-people" href="#/people">人员管理</a>' : ''}
+        ${managing ? '<div class="mobile-management"><a class="plain" href="#/people">人员管理</a><a class="plain" href="#/trash">回收站</a></div>' : ''}
         ${managing ? `<div class="board-action"><a class="primary" href="#/new">${icon('plus')}新建任务</a></div>` : ''}
       </div>
       <img class="board-photo" src="./studio-table.jpg" alt="" width="896" height="1120">
@@ -269,10 +288,10 @@ function boardMarkup() {
     <section class="task-section" aria-labelledby="task-list-heading">
       <h2 id="task-list-heading">任务清单</h2>
       <nav class="tabs" aria-label="任务范围">${options.map(([id, name, count]) =>
-        `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}${count === undefined ? '' : ` <span>${count}</span>`}</button>`).join('')}</nav>
-      ${list}
+        `<button type="button" data-tab="${id}" aria-controls="board-task-list" aria-pressed="${tab === id}">${name}${count === undefined ? '' : ` <span>${count}</span>`}</button>`).join('')}</nav>
+      <div id="board-task-list">${list}</div>
     </section>
-    ${tab === 'inbox' && blocked.length ? `<section class="task-section follow-up" aria-labelledby="follow-up-heading">
+    ${blocked.length ? `<section id="board-follow-up" class="task-section follow-up" aria-labelledby="follow-up-heading"${tab === 'inbox' ? '' : ' hidden'}>
       <h2 id="follow-up-heading">待跟进</h2>${taskList(blocked)}</section>` : ''}
   </main>`;
 }
@@ -353,24 +372,38 @@ function taskActions(task) {
     </form></section>`;
 }
 
-function detailMarkup(task) {
-  if (!task) return `<main class="page">${back}<h1>找不到这项任务</h1></main>`;
+function detailMarkup(task, inTrash = false) {
+  const backLink = inTrash ? backToTrash : back;
+  if (!task) return `<main class="page">${backLink}<h1>找不到这项任务</h1></main>`;
   const latest = task.events.findLast(event => ['submit', 'return', 'approve', 'block', 'reply'].includes(event.kind));
   const history = event => `<li><strong>${actions[event.kind] || '更新任务'}</strong>
     <small class="meta">${meta(personName(event.by), new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(event.at)))}</small>
     ${event.text ? `<p class="description">${e(event.text)}</p>` : ''}${fileMarkup(task, event.attachments)}</li>`;
-  const assign = manager() && task.status !== 'done' ? `<details class="panel"><summary>转派任务</summary>
+  const assign = !inTrash && manager() && task.status !== 'done' ? `<details class="panel"><summary>转派任务</summary>
     <form id="assign" data-task="${e(task.id)}"><input type="hidden" name="version" value="${task.version}">
     <label class="field">新执行人<select name="assignee" required><option value="">选择在岗员工</option>${employeeOptions('', task.assignee)}</select></label>
     <p class="error" role="alert"></p><button class="secondary">确认转派</button></form></details>` : '';
-  return `<main class="page">${back}<section class="panel task-head"><div class="heading"><h1>${e(task.title)}</h1>${badge(task.status)}</div>
+  const visibility = manager() ? `<form id="task-visibility" data-task="${e(task.id)}"><div class="actions">
+    <button class="${inTrash ? 'secondary' : 'danger'}" name="kind" value="${inTrash ? 'restore' : 'delete'}">${inTrash ? '恢复任务' : '删除任务'}</button>
+    </div><p class="error" role="alert"></p></form>` : '';
+  return `<main class="page">${backLink}<section class="panel task-head"><div class="heading"><h1>${e(task.title)}</h1>${badge(task.status)}</div>
     <p class="meta">${meta(personName(task.creator) + '派单', personName(task.assignee) + '执行', dateText(task.due))}</p>
     ${task.reviewer !== task.creator ? `<p class="meta">${e(personName(task.reviewer))}确认</p>` : ''}
-    <p class="description">${e(task.description)}</p>${fileMarkup(task, task.attachments)}
+    ${inTrash ? `<p class="meta">${meta(task.deletedBy ? personName(task.deletedBy) + '删除' : '已删除', deletedTime.format(new Date(task.deletedAt)))}</p>` : ''}
+    <p class="description">${e(task.description)}</p>${fileMarkup(task, task.attachments)}${visibility}
   </section>${latest ? `<section class="panel"><h2>最新进展</h2><ol class="events">${history(latest)}</ol></section>` : ''}
-  ${taskActions(task)}${assign}
+  ${inTrash ? '' : taskActions(task)}${assign}
   <details class="panel"><summary>任务记录</summary><ol class="events">${[...task.events].reverse().map(history).join('')}</ol></details>
   </main>`;
+}
+
+function trashMarkup(path) {
+  if (trash && path.startsWith('/trash/')) return detailMarkup(trash.tasks.find(task => task.id === path.slice(7)), true);
+  const content = trash ? taskList(trash.tasks, '回收站为空', true)
+    : trash === null ? '<div class="loading"><p>回收站暂时无法加载</p><button class="secondary" id="retry-trash">重试</button></div>'
+      : '<p class="loading" role="status">正在读取回收站…</p>';
+  return `<main class="page">${back}<h1>回收站</h1><p class="meta">显示最近三个月内删除的最新 100 条任务</p>
+    <section class="task-section" aria-label="已删除任务">${content}</section></main>`;
 }
 
 function memberFields(person = {}) {
@@ -431,12 +464,14 @@ function workspaceMarkup(path, content) {
   else if (path === '/settings') page = '账号与通知';
   else if (path === '/new' && manager()) page = '新建任务';
   else if (path === '/people' && manager()) page = '人员管理';
+  else if (isTrashRoute(path) && manager()) page = '回收站';
   const nav = (href, label, glyph, current) => `<a href="#${href}"${current ? ` aria-current="${current}"` : ''}>${icon(glyph)}${label}</a>`;
   const boardCurrent = !page ? 'page' : path === '/new' || path.startsWith('/task/') ? 'location' : '';
   return `<div class="workspace">
     <aside class="sidebar">${brand}<nav class="side-nav" aria-label="工作区">
       ${nav('/', '任务工作台', 'board', boardCurrent)}
       ${manager() ? nav('/people', '人员管理', 'people', path === '/people' ? 'page' : '') : ''}
+      ${manager() ? nav('/trash', '回收站', 'list', isTrashRoute(path) ? (path === '/trash' ? 'page' : 'location') : '') : ''}
       ${nav('/settings', '账号与通知', 'bell', path === '/settings' ? 'page' : '')}
     </nav></aside>
     <div class="workspace-body"><header class="top">
@@ -455,6 +490,7 @@ function showRoute() {
     if (pressing) pressing.released = true;
     if (recorder?.state === 'recording') recorder.stop();
     if (routeKey?.startsWith('/task/') && path !== routeKey) actionDraft = draft();
+    if (isTrashRoute(routeKey) && !isTrashRoute(path)) trash = undefined;
     routeKey = path;
     root.scrollTop = 0;
   }
@@ -468,6 +504,7 @@ function showRoute() {
     let content;
     if (path === '/new' && manager()) content = composeMarkup();
     else if (path === '/people' && manager()) content = members ? membersMarkup() : `<main class="page">${back}<h1>人员管理</h1><p class="loading">正在读取人员…</p></main>`;
+    else if (isTrashRoute(path) && manager()) content = trashMarkup(path);
     else if (path === '/settings') content = settingsMarkup();
     else if (path.startsWith('/task/')) content = detailMarkup(board.tasks.find(task => task.id === path.slice(6)));
     else content = boardMarkup();
@@ -485,6 +522,22 @@ async function fetchMembers() {
       showRoute();
     }
   } catch (error) { await handleError(error); }
+}
+
+async function fetchTrash() {
+  if (!manager() || !isTrashRoute(route())) return;
+  const user = session;
+  try {
+    const result = await request('/tasks/trash');
+    if (session === user && isTrashRoute(route())) {
+      trash = result;
+      showRoute();
+    }
+  } catch (error) {
+    if (session !== user || !isTrashRoute(route())) return;
+    if (!trash && error.status !== 401) { trash = null; showRoute(); }
+    else await handleError(error);
+  }
 }
 
 function showFiles() {
@@ -666,8 +719,7 @@ root.addEventListener('change', event => {
     field.value = '';
   } else if (field.id === 'team-group') {
     teamGroup = field.value;
-    showRoute();
-    root.querySelector('#team-group')?.focus({ preventScroll: true });
+    root.querySelector('#team-task-list').innerHTML = teamTaskList();
   } else if (field.name === 'role' && field.form?.id === 'member-new') {
     const department = field.form.querySelector('.department-field');
     const input = department.querySelector('input');
@@ -724,6 +776,7 @@ root.addEventListener('click', async event => {
     const path = link.hash.slice(1);
     navigate(path);
     if (path === '/people') await fetchMembers();
+    if (isTrashRoute(path) && (!trash || path === '/trash')) await fetchTrash();
     return;
   }
   const button = event.target.closest('button');
@@ -747,8 +800,12 @@ root.addEventListener('click', async event => {
   try {
     if (selected && selected !== tab) {
       tab = selected;
-      showRoute();
-      root.querySelector('.tabs [aria-pressed="true"]')?.focus({ preventScroll: true });
+      root.querySelector('#board-task-list').innerHTML = boardTaskView().list;
+      const followUp = root.querySelector('#board-follow-up');
+      if (followUp) followUp.hidden = tab !== 'inbox';
+      for (const option of button.closest('.tabs').querySelectorAll('[data-tab]')) {
+        option.setAttribute('aria-pressed', option === button);
+      }
     }
     if (target) root.querySelector('#' + target)?.click();
     if (remove !== undefined) { currentDraft().files.splice(Number(remove), 1); showFiles(); }
@@ -774,6 +831,7 @@ root.addEventListener('click', async event => {
       flash('已发送测试通知');
     }
     if (button.id === 'logout') await logout();
+    if (button.id === 'retry-trash') await fetchTrash();
     if (button.id === 'reload') location.reload();
   } catch (error) { await handleError(error); }
 });
@@ -790,6 +848,7 @@ root.addEventListener('submit', async event => {
   if (recorder || pressing) return flash('请先结束录音');
   if (form.dataset.member && ['reset', 'disable'].includes(body.kind) &&
       !confirm(body.kind === 'reset' ? '将密码重置为此人的手机号？' : '停用这位员工的账号？')) return;
+  if (form.id === 'task-visibility' && body.kind === 'delete' && !confirm('将这项任务移入回收站？')) return;
   pendingForm = form;
   buttons.forEach(button => { button.disabled = true; });
   const snapshot = session;
@@ -800,7 +859,9 @@ root.addEventListener('submit', async event => {
       return;
     }
     if (form.id === 'password') {
-      const data = await request('/session/password', { method: 'POST', body });
+      const { password, confirmation } = body;
+      if (password !== confirmation) throw new Error('两次输入的密码不一致');
+      const data = await request('/session/password', { method: 'POST', body: { password } });
       if (session !== snapshot) return;
       await useSession(data);
       flash('密码已更新');
@@ -813,6 +874,22 @@ root.addEventListener('submit', async event => {
       await refresh();
       await fetchMembers();
       flash(form.id === 'member-new' ? '账号已开通' : body.kind === 'reset' ? '已重置为手机号' : '已保存');
+      return;
+    }
+    if (form.id === 'task-visibility') {
+      const { task: id } = form.dataset;
+      const shown = route();
+      const deleting = body.kind === 'delete';
+      await request('/tasks/' + id + '/' + body.kind, { method: 'POST' });
+      if (session !== snapshot) return;
+      if (deleting) board.tasks = board.tasks.filter(task => task.id !== id);
+      else if (trash) trash.tasks = trash.tasks.filter(task => task.id !== id);
+      if (route() === shown) navigate(deleting ? '/' : '/trash');
+      flash(deleting ? '任务已移入回收站' : '任务已恢复');
+      if (isTrashRoute(route())) void fetchTrash();
+      void refresh().then(() => {
+        if (session === snapshot && route() === '/' && !pendingForm) showRoute();
+      }).catch(() => {});
       return;
     }
     const creating = form.id === 'new-task';
@@ -850,6 +927,7 @@ root.addEventListener('submit', async event => {
 async function locationChanged() {
   showRoute();
   if (route() === '/people') await fetchMembers();
+  else if (isTrashRoute(route())) await fetchTrash();
   else if (session && board && route() !== '/new') {
     const shown = route();
     try { await refresh(); if (shown === route() && !pendingForm && document.activeElement?.tagName !== 'TEXTAREA') showRoute(); }
@@ -901,6 +979,7 @@ try {
     await refresh();
     showRoute();
     if (route() === '/people') await fetchMembers();
+    else if (isTrashRoute(route())) await fetchTrash();
   } else {
     await syncBinding(null).catch(() => {});
     navigate('/', true);
