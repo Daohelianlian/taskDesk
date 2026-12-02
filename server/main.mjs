@@ -8,6 +8,7 @@ import { openStore } from './store.mjs';
 import { departmentKey, departments, initializeAccounts, installAccounts, publicPerson, writeLock } from './accounts.mjs';
 import { createMedia, describeTitle, installTranscription } from './media.mjs';
 import { createPush, endpointHash, taskNotice, validateSubscription } from './push.mjs';
+import { createTaskLive } from './live.mjs';
 
 const env = process.env;
 const app = express();
@@ -23,6 +24,7 @@ const mutate = writeLock();
 const media = createMedia(env, filesDir);
 const frontendOrigin = env.TASKDESK_FRONTEND_ORIGIN || 'https://web-j.escnsoft.com';
 const canRead = (task, person) => person.role === 'manager' || task.assignee === person.id;
+const participants = task => new Set([task.creator, task.reviewer, task.assignee]);
 const requiresAction = (task, id) => (task.status === 'review' && task.reviewer === id) ||
   (task.assignee === id && ['todo', 'returned'].includes(task.status));
 const badgeFor = (tasks, id) => tasks.filter(task => requiresAction(task, id)).length;
@@ -56,6 +58,7 @@ api.get('/health', async (req, res) => {
 });
 const { activeSession } = installAccounts(api, store, env, mutate);
 const push = createPush(store, env, async id => badgeFor(await store.list(), id), activeSession);
+const live = createTaskLive(canRead, activeSession);
 const asr = installTranscription(api, env, filesDir);
 
 api.get('/board', async (req, res) => {
@@ -78,7 +81,9 @@ api.get('/board', async (req, res) => {
 function notify(person, task, action) {
   const eventId = task.id + '-' + task.version;
   const { title, body } = taskNotice(task, action);
-  void push.send(person, title, body, task.id, eventId)
+  void live.seenBy(person, task.id, task.version).then(seen => {
+    if (!seen) return push.send(person, title, body, task.id, eventId);
+  })
     .catch(error => console.warn('通知处理失败', error.code || error.name));
 }
 
@@ -106,6 +111,31 @@ api.get('/tasks/trash', requireTaskManager, async (req, res) => {
   res.json({ tasks, archivedPeople });
 });
 
+async function currentTask(req) {
+  const task = await store.get(req.params.id);
+  if (!task || task.deletedAt || !canRead(task, req.person)) throw fail(404, '未找到任务');
+  if (req.person.mustChange && !req.session.demo) throw fail(403, '请先设置新密码');
+  return task;
+}
+
+api.get('/tasks/:id', async (req, res) => {
+  const task = await currentTask(req);
+  const ids = new Set([...participants(task), ...task.events.map(event => event.by)]);
+  const people = (await store.accounts()).filter(person => ids.has(person.id)).map(person => ({ id: person.id, name: person.name }));
+  res.json({ task, people });
+});
+
+api.get('/tasks/:id/live', (req, res) => mutate(async () => {
+  const task = await currentTask(req);
+  await requireSession(req);
+  if (!res.destroyed) live.open(req, res, task);
+}));
+
+api.post('/tasks/:id/live/read', (req, res) => {
+  live.confirm(req.session.id, req.params.id, req.body?.stream, req.body?.version);
+  res.sendStatus(204);
+});
+
 async function setTaskDeleted(req, res, deleting) {
   await mutate(async () => {
     await requireSession(req);
@@ -122,6 +152,7 @@ async function setTaskDeleted(req, res, deleting) {
       task.updatedAt = new Date().toISOString();
     }
     if (!await store.save(task)) throw fail(409, '任务已更新，请刷新后重试');
+    live.publish(task);
   });
   res.sendStatus(204);
 }
@@ -189,10 +220,15 @@ const transitions = {
   approve: { from: ['review'], to: 'done', actor: 'reviewer', notice: ['assignee', '已完成'] },
   return: { from: ['review'], to: 'returned', actor: 'reviewer', note: true, notice: ['assignee', '退回修改'] },
   assign: { from: ['todo', 'doing', 'blocked', 'returned', 'review'], to: 'todo', actor: 'manager', notice: ['assignee', '转派任务'] },
+  message: { actor: 'participant', note: true },
 };
 
 function validateAction(task, person, version, action) {
   if (!task || task.deletedAt || !canRead(task, person)) throw fail(404, '未找到任务');
+  if (action?.actor === 'participant') {
+    if (!participants(task).has(person.id)) throw fail(403, '当前账号不能发送消息');
+    return;
+  }
   if (!action?.from.includes(task.status) || task.version !== version) throw fail(409, '任务已更新，请刷新后重试');
   if (action.actor === 'manager' ? person.role !== 'manager' : task[action.actor] !== person.id) {
     throw fail(403, '当前账号不能操作这项任务');
@@ -201,18 +237,32 @@ function validateAction(task, person, version, action) {
 
 api.post('/tasks/:id/actions', media.upload, async (req, res, next) => {
   let task;
+  let duplicate = false;
   const kind = text(req.body?.kind, 20);
   const action = Object.hasOwn(transitions, kind) ? transitions[kind] : undefined;
   const version = Number(req.body?.version);
   const note = text(req.body?.note, 2000);
+  const messageId = kind === 'message' ? text(req.body?.id, 36) : '';
+  const hasMessage = previous => messageId && previous.events.some(event => event.id === messageId && event.by === req.person.id);
   try {
-    validateAction(await store.get(req.params.id), req.person, version, action);
+    const original = await currentTask(req);
+    validateAction(original, req.person, version, action);
+    if (kind === 'message' && !uuid.test(messageId)) throw fail(400, '请重试发送消息');
+    if (hasMessage(original)) {
+      await media.discard(req);
+      return res.json({ task: original });
+    }
     if (action.note && !note && !req.files?.length) throw fail(400, '请填写说明或添加附件');
     const attachments = await media.commit(req);
     await mutate(async () => {
       await requireSession(req);
       const previous = await store.get(req.params.id);
       validateAction(previous, req.person, version, action);
+      if (hasMessage(previous)) {
+        duplicate = true;
+        task = previous;
+        return;
+      }
       let assignee = previous.assignee;
       let message = note;
       if (kind === 'assign') {
@@ -223,16 +273,20 @@ api.post('/tasks/:id/actions', media.upload, async (req, res, next) => {
       }
       const now = new Date().toISOString();
       task = {
-        ...previous, assignee, version: previous.version + 1, status: action.to, updatedAt: now,
-        events: [...previous.events, { kind, by: req.person.id, at: now, text: message, attachments }],
+        ...previous, assignee, version: previous.version + 1, status: action.to || previous.status, updatedAt: now,
+        events: [...previous.events, { ...(messageId ? { id: messageId } : {}), kind, by: req.person.id, at: now, text: message, attachments }],
       };
       if (!await store.save(task)) throw fail(409, '任务已更新，请刷新后重试');
+      live.publish(task);
     });
   } catch (error) {
     await media.discard(req);
     return next(error);
   }
-  if (action.notice) notify(task[action.notice[0]], task, action.notice[1]);
+  if (duplicate) await media.discard(req);
+  else if (kind === 'message') {
+    for (const person of participants(task)) if (person !== req.person.id) notify(person, task, '新消息');
+  } else if (action.notice) notify(task[action.notice[0]], task, action.notice[1]);
   res.json({ task });
 });
 

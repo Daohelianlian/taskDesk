@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,7 @@ import webpush from 'web-push';
 import { createMedia } from '../server/media.mjs';
 import { createPush, taskNotice } from '../server/push.mjs';
 import { optimizeImage } from '../web/lossless.js';
+import { readUpdates } from '../web/task-stream.js';
 
 const root = new URL('../', import.meta.url);
 const directory = await mkdtemp(join(tmpdir(), 'taskdesk-smoke-'));
@@ -243,6 +244,7 @@ try {
   for (const item of recentTrash.slice(0, 2)) await visibility('admin', item.id, 'restore');
   assert.deepEqual((await trash('admin')).tasks.map(item => item.id), recentTrash.slice(2).map(item => item.id));
   assert.equal((await request('/accounts', { person: 'admin' })).people.some(item => item.id === demoAssignee.id), false);
+  await verifyTaskLive(restored);
 
   const speech = new FormData();
   speech.set('audio', new Blob(['fixture M4A'], { type: 'audio/mp4' }), 'fixture.m4a');
@@ -288,7 +290,7 @@ try {
   await verifyCompression(picture);
   await verifyQiniu();
   await verifyQiniuPublic(picture);
-  console.log('通过：部门管理、密码重置、设备会话、派单验收、回收站权限与恢复、通知内容与隔离和七牛附件。');
+  console.log('通过：派单验收、即时对话、在线回执与离线通知、会话隔离、回收站和七牛附件。');
 } finally {
   if (child.exitCode === null) {
     child.kill();
@@ -296,6 +298,45 @@ try {
   }
   await new Promise(resolve => asr.close(resolve));
   await rm(directory, { recursive: true, force: true });
+}
+
+async function verifyTaskLive(task) {
+  const path = '/tasks/' + task.id;
+  await post('/push/subscribe', 'lin', subscriptionFor('lin-chat'), 204);
+  await request(path, { person: 'zhou', status: 404 });
+  await post(path + '/actions', 'lead', { kind: 'message', id: randomUUID(), note: '权限测试' }, 403);
+  const controller = new AbortController();
+  const response = await fetch(base + path + '/live', {
+    headers: { Authorization: 'Bearer ' + sessions.get('lin').token }, signal: controller.signal,
+  });
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+  const frames = new EventEmitter();
+  const nextFrame = async () => (await once(frames, 'frame', { signal: AbortSignal.timeout(5000) }))[0];
+  const listening = readUpdates(response.body, controller, frame => frames.emit('frame', frame));
+  try {
+    const first = await nextFrame();
+    assert.equal(first.version, task.version);
+    const send = (note, id = randomUUID()) => post(path + '/actions', 'owner', { kind: 'message', id, note });
+    const id = randomUUID();
+    const received = nextFrame();
+    const { task: updated } = await send('客户端已显示这条消息', id);
+    const frame = await received;
+    assert.equal(frame.version, updated.version);
+    const read = await request(path, { person: 'lin' });
+    assert.equal(read.task.events.at(-1).text, '客户端已显示这条消息');
+    assert.equal(read.task.status, 'done');
+    await post(path + '/live/read', 'lin', frame, 204);
+    assert.equal((await send('重复请求', id)).task.version, updated.version);
+
+    const another = nextFrame();
+    const { task: unseen } = await send('客户端未确认显示这条消息');
+    await post(path + '/live/read', 'owner', await another, 204);
+    await verifyTaskNotice(task.id, unseen.version, 'lin', `新消息 · ${task.title}`, '客户端未确认显示这条消息');
+    assert.equal(notices.some(notice => notice.eventId === `${task.id}-${updated.version}`), false);
+  } finally {
+    controller.abort();
+    await listening.catch(error => { if (error.name !== 'AbortError') throw error; });
+  }
 }
 
 async function verifyPush(old, next, task) {

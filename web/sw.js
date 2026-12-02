@@ -1,8 +1,8 @@
 const scope = new URL(self.registration.scope);
 const shell = new URL('./', scope).href;
-const cacheName = 'taskdesk-shell-v10';
+const cacheName = 'taskdesk-shell-v11';
 const assets = [
-  './', './index.html', './styles.css', './app.js', './lossless.js', './manifest.webmanifest',
+  './', './index.html', './styles.css', './app.js', './lossless.js', './task-stream.js', './image-viewer.js', './manifest.webmanifest',
   './studio-table.jpg', './icons/taskdesk-192.png', './icons/taskdesk-512.png',
 ];
 const bindingCache = 'taskdesk-device-v1';

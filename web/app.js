@@ -1,4 +1,6 @@
 import { optimizeImage } from './lossless.js';
+import { readUpdates } from './task-stream.js';
+import { openImageViewer } from './image-viewer.js';
 
 const root = document.querySelector('#app');
 const toast = document.querySelector('#toast');
@@ -19,6 +21,8 @@ let tab = 'inbox';
 let teamGroup = '';
 let newDraft = draft();
 let actionDraft = draft();
+let chatKind = 'message';
+let taskLive;
 let recorder;
 let pressing;
 let pendingForm;
@@ -65,19 +69,20 @@ const worker = 'serviceWorker' in navigator
 let activeWorker;
 void worker.then(registration => { activeWorker = registration; });
 
-async function request(path, { token = session?.token, body, method = 'GET', file = false } = {}) {
+async function request(path, { token = session?.token, body, method = 'GET', file = false, stream = false, signal } = {}) {
   const headers = new Headers();
   if (token) headers.set('Authorization', 'Bearer ' + token);
   if (body && !(body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
     body = JSON.stringify(body);
   }
-  const response = await fetch(api + path, { headers, body, method });
+  const response = await fetch(api + path, { headers, body, method, signal });
   if (!response.ok) {
     const value = await response.json().catch(() => ({}));
     throw Object.assign(new Error(value.error || '请求失败，请重试'), { status: response.status, token });
   }
   if (response.status === 204) return;
+  if (stream) return response.body;
   if (file && !response.headers.get('content-type')?.includes('application/json')) return response.blob();
   return response.json();
 }
@@ -146,6 +151,7 @@ function useSession(next, persist = true, expected) {
     teamGroup = '';
     newDraft = draft();
     actionDraft = draft();
+    chatKind = 'message';
     if (!next || previous?.binding !== next.binding) history.replaceState(null, '', '#/');
     if (persist) {
       if (next) localStorage.setItem(sessionKey, JSON.stringify(next));
@@ -354,36 +360,69 @@ function fileMarkup(task, files) {
   </div>`).join('')}</div>` : '';
 }
 
-function taskActions(task) {
+function chatActions(task) {
   const id = board.person.id;
-  const reviewing = task.status === 'review' && task.reviewer === id;
-  const reply = task.status === 'blocked' && task.creator === id;
-  const handling = !manager() && task.assignee === id && ['todo', 'doing', 'returned', 'blocked'].includes(task.status);
-  const act = (value, label, style) => `<button class="${style}" name="kind" value="${value}">${label}</button>`;
-  if (!reviewing && !reply && !handling) return '';
-  const buttons = reviewing ? act('return', '退回修改', 'danger') + act('approve', '确认完成', 'primary')
-    : reply ? act('reply', '发送补充说明', 'primary') :
-      (task.status !== 'doing' ? act('start', task.status === 'todo' ? '开始处理' : '继续处理', 'secondary') : '') +
-      (task.status !== 'blocked' ? act('block', '反馈阻塞', 'secondary') : '') + act('submit', '提交成果', 'primary');
-  return `<section class="panel"><h2>${reviewing ? '成果验收' : reply ? '跟进阻塞' : '任务处理'}</h2>
-    <form id="task-action" data-task="${e(task.id)}">
-      <input type="hidden" name="version" value="${task.version}">
-      <label class="field">${reviewing ? '验收意见' : '说明'}<textarea name="note" rows="3" maxlength="2000" placeholder="${reviewing ? '退回时请写清要改哪里' : '可以写说明或附图'}">${e(actionDraft.note)}</textarea></label>
-      ${fileInputs()}<div class="actions"><button id="record" type="button" class="secondary">录语音</button>${picker()}</div>
-      <p id="voice-status" class="meta" role="status"></p>
-      <div id="picked" class="file-list">${attachmentDraftMarkup(actionDraft)}</div>
-      <p id="form-error" class="error" role="alert"></p><div class="actions">${buttons}</div>
-    </form></section>`;
+  if (task.status === 'review' && task.reviewer === id) return ['approve', 'return'];
+  if (task.status === 'blocked' && task.creator === id) return ['reply'];
+  if (task.assignee !== id || !['todo', 'doing', 'returned', 'blocked'].includes(task.status)) return [];
+  return ['submit', ...(task.status !== 'doing' ? ['start'] : []), ...(task.status !== 'blocked' ? ['block'] : [])];
 }
 
-function taskTimeline(task) {
-  const steps = [...task.events].reverse().map(event => `<li>
-    <div class="timeline-heading"><h3>${actions[event.kind] || '更新任务'}</h3>
-      <span class="meta">${e(personName(event.by))} · <time datetime="${e(event.at)}">${eventTime.format(new Date(event.at))}</time></span></div>
-    ${event.text ? `<p class="description">${e(event.text)}</p>` : ''}${fileMarkup(task, event.attachments)}</li>`);
-  return `<section class="panel task-history" aria-labelledby="task-history-heading"><h2 id="task-history-heading">任务记录</h2>
-    ${steps.length ? `<ol class="task-timeline" role="list" reversed>${steps.join('')}</ol>` : '<p class="meta">暂无任务记录</p>'}
-  </section>`;
+const canChat = task => [task.assignee, task.creator, task.reviewer].includes(board.person.id);
+const canAssign = task => manager() && task.status !== 'done';
+const chatHints = { submit: '填写交稿说明或添加附件', return: '填写退回原因或添加附件', block: '说明遇到的阻塞',
+  reply: '填写补充说明或添加附件', approve: '可填写验收意见', start: '可填写处理说明' };
+
+function chatMenu(task, inTrash) {
+  const buttons = inTrash ? '' : chatActions(task).map(kind =>
+    `<button type="button" data-chat-kind="${kind}" class="${kind === 'return' ? 'danger' : 'secondary'}">${actions[kind]}</button>`).join('');
+  const visibility = manager() ? `<form id="task-visibility" data-task="${e(task.id)}">
+    <button class="${inTrash ? 'secondary' : 'danger'}" name="kind" value="${inTrash ? 'restore' : 'delete'}">${inTrash ? '恢复任务' : '删除任务'}</button>
+    <p class="error" role="alert"></p></form>` : '';
+  if (!buttons && !visibility) return '';
+  return `<details class="chat-menu"><summary aria-label="任务操作">任务操作</summary><div class="chat-menu-items">
+    ${buttons}${!inTrash && canAssign(task) ? '<button class="secondary" type="button" id="open-assign" aria-haspopup="dialog" aria-controls="assign-dialog">转派任务</button>' : ''}${visibility}
+  </div></details>`;
+}
+
+function chatFacts(task, inTrash) {
+  return `${badge(task.status)} <span class="meta">${meta(personName(task.creator) + '派单', personName(task.assignee) + '执行',
+    task.reviewer !== task.creator && personName(task.reviewer) + '验收', dateText(task.due),
+    inTrash && '删除于 ' + deletedTime.format(new Date(task.deletedAt)))}</span>`;
+}
+
+function chatEvent(task, event) {
+  const own = board.person.id === event.by;
+  const created = event.kind === 'created';
+  const content = created ? { text: task.description, attachments: task.attachments } : event;
+  const action = event.kind === 'message' ? '' : actions[event.kind] || '更新任务';
+  const time = `<time datetime="${e(event.at)}">${eventTime.format(new Date(event.at))}</time>`;
+  const name = e(personName(event.by));
+  if (!content.text && !content.attachments?.length) {
+    return `<li class="chat-system">${name} · ${action} · ${time}</li>`;
+  }
+  return `<li class="chat-message ${own ? 'chat-own' : ''}">
+    <span class="avatar" aria-hidden="true">${e([...personName(event.by)][0])}</span>
+    <div class="chat-entry"><div class="meta">${name} · ${time}</div>
+      <div class="chat-bubble">${action ? `<strong class="chat-action">${action}</strong>` : ''}
+        ${content.text ? `<p class="description">${e(content.text)}</p>` : ''}${fileMarkup(task, content.attachments || [])}</div></div></li>`;
+}
+
+function chatComposer(task) {
+  return `<form id="task-action" class="chat-composer" data-task="${e(task.id)}">
+    <input type="hidden" name="version" value="${task.version}">
+    ${fileInputs()}<div class="chat-draft-extras">
+      <p id="voice-status" class="meta" role="status"></p>
+      <div id="picked" class="file-list">${attachmentDraftMarkup(actionDraft)}</div>
+      <p id="form-error" class="error" role="alert"></p>
+      <div id="chat-mode" class="chat-mode" hidden><strong></strong><button class="plain" id="cancel-chat-kind" type="button">取消操作</button></div>
+    </div>
+    <div class="chat-input-row">
+      <button class="secondary more" id="toggle-picker" type="button" aria-label="添加附件" aria-expanded="false">＋</button>
+      <textarea name="note" aria-label="输入消息" rows="1" maxlength="2000" placeholder="输入消息">${e(actionDraft.note)}</textarea>
+      <button class="primary" id="send-chat" name="kind" value="message">发送</button>
+    </div><div id="picker-menu" class="chat-picker" hidden><div class="actions">${picker()}<button id="record" type="button" class="plain">录语音</button></div></div>
+  </form>`;
 }
 
 function assignDialog(task) {
@@ -403,22 +442,21 @@ function assignDialog(task) {
 }
 
 function detailMarkup(task, inTrash = false) {
-  const backLink = inTrash ? backToTrash : back;
-  if (!task) return `<main class="page">${backLink}<h1>找不到这项任务</h1></main>`;
-  const facts = [['派单人', personName(task.creator)], ['执行人', personName(task.assignee)]];
-  if (task.reviewer !== task.creator) facts.push(['验收人', personName(task.reviewer)]);
-  if (task.due) facts.push(['截止日期', task.due]);
-  const canAssign = !inTrash && manager() && task.status !== 'done';
-  const visibility = manager() ? `<form id="task-visibility" data-task="${e(task.id)}"><div class="actions">
-    <button class="${inTrash ? 'secondary' : 'danger'}" name="kind" value="${inTrash ? 'restore' : 'delete'}">${inTrash ? '恢复任务' : '删除任务'}</button>
-    ${canAssign ? '<button class="secondary" type="button" id="open-assign" aria-haspopup="dialog" aria-controls="assign-dialog">转派任务</button>' : ''}
-    </div><p class="error" role="alert"></p></form>` : '';
-  return `<main class="page">${backLink}<section class="panel task-head"><div class="heading"><h1>${e(task.title)}</h1>${badge(task.status)}</div>
-    <dl class="task-facts">${facts.map(([label, value]) => `<div><dt class="meta">${label}</dt><dd>${e(value)}</dd></div>`).join('')}</dl>
-    ${inTrash ? `<p class="meta">${meta(task.deletedBy ? personName(task.deletedBy) + '删除' : '已删除', deletedTime.format(new Date(task.deletedAt)))}</p>` : ''}
-    ${task.description ? `<p class="description">${e(task.description)}</p>` : ''}${fileMarkup(task, task.attachments)}${visibility}
-  </section>
-  ${inTrash ? '' : taskActions(task)}${taskTimeline(task)}${canAssign ? assignDialog(task) : ''}
+  if (!task) return `<main class="page">${inTrash ? backToTrash : back}<h1>找不到这项任务</h1></main>`;
+  if (!inTrash && chatKind !== 'message' && !chatActions(task).includes(chatKind)) chatKind = 'message';
+  const events = task.events.length ? task.events : [{ kind: 'created', by: task.creator, at: task.updatedAt }];
+  return `<main class="conversation" data-task="${e(task.id)}" data-version="${task.version}" data-events="${task.events.length}"
+    data-status="${e(task.status)}" data-assignee="${e(task.assignee)}">
+    <header class="chat-header">
+      <a class="chat-back" href="#/${inTrash ? 'trash' : ''}" aria-label="${inTrash ? '返回回收站' : '返回工作台'}">${icon('back')}</a>
+      <div class="chat-title"><h1 title="${e(task.title)}">${e(task.title)}</h1><div id="chat-facts">${chatFacts(task, inTrash)}</div></div>
+      <div id="chat-tools">${chatMenu(task, inTrash)}</div>
+    </header>
+    <section class="chat-thread" aria-label="任务对话" tabindex="0">
+      <ol class="chat-events" role="log" aria-live="polite">${events.map(event => chatEvent(task, event)).join('')}</ol>
+    </section>
+    ${!inTrash && canChat(task) ? chatComposer(task) : ''}
+    ${!inTrash && canAssign(task) ? assignDialog(task) : ''}
   </main>`;
 }
 
@@ -514,12 +552,17 @@ function showRoute() {
   if (path !== routeKey) {
     if (pressing) pressing.released = true;
     if (recorder?.state === 'recording') recorder.stop();
-    if (routeKey?.startsWith('/task/') && path !== routeKey) actionDraft = draft();
+    if (routeKey?.startsWith('/task/') && path !== routeKey) {
+      actionDraft = draft();
+      chatKind = 'message';
+    }
     if (isTrashRoute(routeKey) && !isTrashRoute(path)) trash = undefined;
     routeKey = path;
     root.scrollTop = 0;
   }
   renderVersion++;
+  document.querySelector('.photo-viewer')?.close();
+  chatImages.disconnect();
   mediaUrls.forEach(url => URL.revokeObjectURL(url));
   mediaUrls.clear();
   if (!session) root.innerHTML = entryMarkup();
@@ -534,6 +577,145 @@ function showRoute() {
     else if (path.startsWith('/task/')) content = detailMarkup(board.tasks.find(task => task.id === path.slice(6)));
     else content = boardMarkup();
     root.innerHTML = workspaceMarkup(path, content);
+  }
+  if (root.querySelector('.conversation')) {
+    setChatKind(chatKind);
+    scrollChat();
+    observeChatImages();
+  }
+  syncTaskLive();
+}
+
+function scrollChat() {
+  const thread = root.querySelector('.chat-thread');
+  if (thread) thread.scrollTop = thread.scrollHeight;
+}
+
+const nearChatEnd = thread => thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
+const chatImages = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting) continue;
+    chatImages.unobserve(target);
+    if (target.isConnected && !target.dataset.full) void showFile(target).catch(() => {});
+  }
+});
+
+function observeChatImages() {
+  for (const button of root.querySelectorAll('.chat-events [data-type^="image/"]:not([data-preview])')) {
+    button.dataset.preview = '1';
+    chatImages.observe(button);
+  }
+}
+
+function sizeChatInput() {
+  const field = root.querySelector('.chat-composer textarea');
+  if (!field) return;
+  field.style.height = '';
+  field.style.height = field.scrollHeight + 2 + 'px';
+}
+
+function setChatKind(kind) {
+  chatKind = kind;
+  const form = root.querySelector('.chat-composer');
+  if (!form) return;
+  const mode = form.querySelector('#chat-mode');
+  mode.hidden = kind === 'message';
+  mode.querySelector('strong').textContent = actions[kind] || '';
+  const send = form.querySelector('#send-chat');
+  send.value = kind;
+  send.textContent = kind === 'message' ? '发送' : actions[kind];
+  form.elements.note.placeholder = chatHints[kind] || '输入消息';
+  sizeChatInput();
+}
+
+function updateChatTask(task, people = []) {
+  const previous = board.tasks.find(item => item.id === task.id);
+  if (previous?.version > task.version) task = previous;
+  board.tasks = [task, ...board.tasks.filter(item => item.id !== task.id)];
+  for (const person of people) {
+    const known = board.people.find(item => item.id === person.id);
+    if (known) known.name = person.name;
+    else board.people.push(person);
+  }
+  const id = board.person.id;
+  board.badge = board.tasks.filter(item => (item.status === 'review' && item.reviewer === id) ||
+    (item.assignee === id && ['todo', 'returned'].includes(item.status))).length;
+  badgeCount();
+
+  if (route() !== '/task/' + task.id) return;
+  const view = root.querySelector('.conversation');
+  if (!view || view.dataset.task !== task.id) return showRoute();
+  if (task.version <= Number(view.dataset.version)) return;
+  const thread = view.querySelector('.chat-thread');
+  const follow = nearChatEnd(thread);
+  const start = Number(view.dataset.events);
+  view.querySelector('.chat-events').insertAdjacentHTML('beforeend', task.events.slice(start).map(event => chatEvent(task, event)).join(''));
+  view.dataset.events = task.events.length;
+  view.dataset.version = task.version;
+  view.querySelector('#chat-facts').innerHTML = chatFacts(task, false);
+  if (view.dataset.status !== task.status || view.dataset.assignee !== task.assignee) {
+    view.querySelector('#chat-tools').innerHTML = chatMenu(task, false);
+    if (!canAssign(task) || view.dataset.assignee !== task.assignee) view.querySelector('#assign-dialog')?.remove();
+    if (canAssign(task) && !view.querySelector('#assign-dialog')) view.insertAdjacentHTML('beforeend', assignDialog(task));
+    if (chatKind !== 'message' && !chatActions(task).includes(chatKind)) setChatKind('message');
+    view.dataset.status = task.status;
+    view.dataset.assignee = task.assignee;
+  }
+  for (const form of view.querySelectorAll('#task-action, #assign')) form.elements.version.value = task.version;
+  observeChatImages();
+  if (follow) scrollChat();
+}
+
+function syncTaskLive() {
+  const id = /^\/task\/([a-z0-9-]{1,40})$/.exec(route())?.[1];
+  const watching = id && board && session && !board.person.mustChange && !document.hidden && navigator.onLine;
+  if (watching && taskLive?.id === id && taskLive.session === session) return;
+  taskLive?.controller.abort();
+  taskLive = undefined;
+  if (!watching) return;
+  const watch = { id, session, controller: new AbortController() };
+  taskLive = watch;
+  void followTask(watch);
+}
+
+async function followTask(watch) {
+  const { controller, id, session: user } = watch;
+  const path = '/tasks/' + id;
+  const isWatching = () => taskLive === watch && !controller.signal.aborted && !document.hidden && route() === '/task/' + id;
+  const options = { token: user.token, signal: controller.signal };
+  let retry = true;
+  try {
+    const body = await request(path + '/live', { ...options, stream: true });
+    await readUpdates(body, controller, async frame => {
+      if (!isWatching()) return false;
+      if (frame.removed) throw Object.assign(new Error('任务已移除'), { status: 404 });
+      const displayed = Number(root.querySelector('.conversation')?.dataset.version) || 0;
+      if (frame.version > displayed) {
+        const data = await request(path, options);
+        if (!isWatching()) return false;
+        updateChatTask(data.task, data.people);
+      }
+      const view = root.querySelector('.conversation');
+      if (isWatching() && view?.dataset.task === id && Number(view.dataset.version) >= frame.version) {
+        void request(path + '/live/read', { ...options, method: 'POST', body: { stream: frame.stream, version: frame.version } }).catch(() => {});
+      }
+    });
+  } catch (error) {
+    if (!isWatching()) return;
+    if ([403, 404].includes(error.status)) {
+      retry = false;
+      board.tasks = board.tasks.filter(task => task.id !== id);
+      showRoute();
+    } else if (error.status === 401) {
+      retry = false;
+      await handleError(error);
+    }
+  } finally {
+    if (retry && taskLive === watch) setTimeout(() => {
+      if (taskLive !== watch) return;
+      taskLive = undefined;
+      syncTaskLive();
+    }, 1500);
   }
 }
 
@@ -607,6 +789,7 @@ async function transcribe(entry) {
     value[field] = [value[field], result.text].filter(Boolean).join('\n').slice(0, 2000);
     const description = root.querySelector('[name="' + field + '"]');
     if (description) description.value = value[field];
+    if (field === 'note') sizeChatInput();
     if (field === 'description' && !value.title) {
       value.title = result.title;
       root.querySelector('[name="title"]').value = result.title;
@@ -692,7 +875,16 @@ async function enablePush() {
 async function showFile(button, full = false) {
   const { task, file, type, name } = button.dataset;
   const image = /^image\/(jpeg|png|webp|gif|heic|heif)$/.test(type);
-  const response = await request('/tasks/' + task + '/files/' + file + (image && !full ? '?preview=1' : ''), { file: true });
+  const path = '/tasks/' + task + '/files/' + file;
+  if (image && full && button.closest('.chat-thread')) {
+    openImageViewer(button, name, button.querySelector('img')?.src, () => request(path, { file: true }));
+    return;
+  }
+  if (button.dataset.loading) return;
+  button.dataset.loading = '1';
+  let response;
+  try { response = await request(path + (image && !full ? '?preview=1' : ''), { file: true }); }
+  finally { delete button.dataset.loading; }
   if (!button.isConnected) return;
   const url = response instanceof Blob ? URL.createObjectURL(response) : response.url;
   if (response instanceof Blob) mediaUrls.add(url);
@@ -704,12 +896,29 @@ async function showFile(button, full = false) {
     item.textContent = '下载附件';
   } else {
     item.src = url;
-    if (image) item.alt = name;
+    if (image) {
+      item.alt = name;
+      const thread = button.closest('.chat-thread');
+      if (nearChatEnd(thread)) {
+        const top = thread.scrollTop;
+        item.addEventListener('load', () => { if (thread.isConnected && thread.scrollTop >= top - 24) scrollChat(); }, { once: true });
+      }
+    }
     else { item.controls = true; item.playsInline = true; item.preload = 'metadata'; }
   }
   if (image && !full) {
     button.textContent = '查看原图';
     button.dataset.full = '1';
+    if (button.closest('.chat-thread')) {
+      button.classList.add('chat-preview');
+      button.setAttribute('aria-label', '查看原图 ' + (name || '图片'));
+      button.replaceChildren(item);
+      item.addEventListener('error', () => {
+        button.classList.remove('chat-preview');
+        button.textContent = '查看原图';
+      }, { once: true });
+      return;
+    }
     const previous = button.parentElement.querySelector('img');
     if (previous) previous.replaceWith(item);
     else button.before(item);
@@ -735,7 +944,12 @@ root.addEventListener('input', event => {
   const field = event.target;
   if (field.name === 'group') departmentSuggestions(field);
   if (field.form?.id === 'new-task') newDraft[field.name] = field.value;
-  if (field.form?.id === 'task-action' && field.name === 'note') actionDraft.note = field.value;
+  if (field.form?.id === 'task-action' && field.name === 'note') {
+    actionDraft.note = field.value;
+    const follow = nearChatEnd(root.querySelector('.chat-thread'));
+    sizeChatInput();
+    if (follow) scrollChat();
+  }
 });
 root.addEventListener('change', event => {
   const field = event.target;
@@ -798,6 +1012,8 @@ root.addEventListener('cancel', event => {
 }, true);
 
 root.addEventListener('click', async event => {
+  const menu = root.querySelector('.chat-menu[open]');
+  if (menu && !menu.contains(event.target)) menu.open = false;
   const link = event.target.closest('a[href^="#"]');
   if (link) {
     event.preventDefault();
@@ -805,6 +1021,7 @@ root.addEventListener('click', async event => {
     navigate(path);
     if (path === '/people') await fetchMembers();
     if (isTrashRoute(path) && (!trash || path === '/trash')) await fetchTrash();
+    if (path === '/') await checkSession(true);
     return;
   }
   const button = event.target.closest('button');
@@ -826,13 +1043,25 @@ root.addEventListener('click', async event => {
   }
   const { tab: selected, picker: target, remove, file, transcribe: voice } = button.dataset;
   try {
+    if (button.dataset.chatKind) {
+      if (pendingForm) return;
+      setChatKind(button.dataset.chatKind);
+      if (menu) menu.open = false;
+      if (['submit', 'return', 'block', 'reply'].includes(chatKind)) root.querySelector('.chat-composer textarea')?.focus();
+      else root.querySelector('#send-chat')?.focus();
+    }
+    if (button.id === 'cancel-chat-kind' && !pendingForm) {
+      setChatKind('message');
+      root.querySelector('.chat-composer textarea')?.focus();
+    }
     if (button.id === 'open-assign') {
       if (pendingForm) return;
       if (recorder || pressing) return flash('请先结束录音');
       const dialog = root.querySelector('#assign-dialog');
       dialog.querySelector('form').reset();
       dialog.querySelector('.error').textContent = '';
-      button.focus({ preventScroll: true });
+      if (menu) menu.open = false;
+      (menu?.querySelector('summary') || button).focus({ preventScroll: true });
       dialog.showModal();
     }
     if (button.id === 'cancel-assign') button.closest('dialog').close();
@@ -848,12 +1077,14 @@ root.addEventListener('click', async event => {
     if (target) root.querySelector('#' + target)?.click();
     if (remove !== undefined) { currentDraft().files.splice(Number(remove), 1); showFiles(); }
     if (voice !== undefined) await transcribe(currentDraft().files[Number(voice)]);
-    if (file) await showFile(button, button.dataset.full === '1');
+    if (file) await showFile(button, button.dataset.full === '1' || Boolean(button.closest('.chat-thread')));
     if (button.id === 'focus-text') root.querySelector('[name="description"]').focus();
     if (button.id === 'toggle-picker') {
+      const follow = nearChatEnd(root.querySelector('.chat-thread'));
       const menu = root.querySelector('#picker-menu');
       menu.hidden = !menu.hidden;
       button.setAttribute('aria-expanded', !menu.hidden);
+      if (follow) scrollChat();
     }
     if (button.id === 'record' || (button.id === 'hold' && event.detail === 0)) {
       if (recorder?.state === 'recording') stopRecording();
@@ -881,9 +1112,14 @@ root.addEventListener('submit', async event => {
   const submitter = event.submitter;
   const values = new FormData(form);
   if (submitter?.name) values.set(submitter.name, submitter.value);
+  if (form.id === 'task-action' && !values.has('kind')) values.set('kind', chatKind);
   const body = Object.fromEntries(values);
   const buttons = [...form.querySelectorAll('button')];
   if (recorder || pressing) return flash('请先结束录音');
+  if (form.id === 'task-action' && ['message', 'submit', 'return', 'block', 'reply'].includes(body.kind) &&
+      !body.note?.trim() && !actionDraft.files.length) {
+    return handleError(new Error(chatHints[body.kind] || '请输入消息或添加附件'), form);
+  }
   if (form.dataset.member && ['reset', 'disable'].includes(body.kind) &&
       !confirm(body.kind === 'reset' ? '将密码重置为此人的手机号？' : '停用这位员工的账号？')) return;
   if (form.id === 'task-visibility' && body.kind === 'delete' && !confirm('将这项任务移入回收站？')) return;
@@ -933,12 +1169,14 @@ root.addEventListener('submit', async event => {
     const creating = form.id === 'new-task';
     const assigning = form.id === 'assign';
     if (!creating && form.id !== 'task-action' && !assigning) return;
+    const sentDraft = !assigning && currentDraft();
+    const sentFiles = sentDraft ? [...sentDraft.files] : [];
+    const shown = route();
     if (assigning) values.set('kind', 'assign');
     else {
-      const value = currentDraft();
-      if (value.files.some(entry => entry.transcribing)) throw new Error('正在转写，请稍候');
-      if (creating) values.set('id', value.id);
-      for (const entry of value.files) {
+      if (sentFiles.some(entry => entry.transcribing)) throw new Error('正在转写，请稍候');
+      if (creating || body.kind === 'message') values.set('id', sentDraft.id);
+      for (const entry of sentFiles) {
         await entry.ready;
         if (entry.file.size > 15 * 1024 * 1024) throw new Error(entry.file.name + '超过 15 MB');
         values.append('files', entry.file, entry.file.name);
@@ -947,16 +1185,34 @@ root.addEventListener('submit', async event => {
     if (session !== snapshot) return;
     const result = await request(creating ? '/tasks' : '/tasks/' + form.dataset.task + '/actions', { method: 'POST', body: values });
     if (session !== snapshot) return;
-    board.tasks = [result.task, ...board.tasks.filter(task => task.id !== result.task.id)];
-    if (creating) newDraft = draft();
-    else actionDraft = draft();
-    if (creating) navigate('/task/' + result.task.id, true);
-    else {
-      showRoute();
-      if (assigning) root.querySelector('#open-assign')?.focus({ preventScroll: true });
+    if (creating) {
+      newDraft = draft();
+      updateChatTask(result.task);
+      navigate('/task/' + result.task.id, true);
+      flash('任务已派发');
+      return;
     }
-    flash(creating ? '任务已派发' : assigning ? '任务已转派' : '任务已更新');
-    void refresh().catch(() => {});
+    updateChatTask(result.task);
+    if (route() === shown && shown === '/task/' + result.task.id) {
+      if (assigning) {
+        form.closest('dialog')?.close();
+        const tools = root.querySelector('.chat-menu');
+        if (tools) tools.open = false;
+        tools?.querySelector('summary')?.focus({ preventScroll: true });
+      } else if (actionDraft === sentDraft) {
+        actionDraft = { ...draft(), note: sentDraft.note === body.note ? '' : sentDraft.note,
+          files: sentDraft.files.filter(entry => !sentFiles.includes(entry)) };
+        form.elements.note.value = actionDraft.note || '';
+        form.querySelector('.error').textContent = '';
+        showFiles();
+        setChatKind('message');
+        const pickerMenu = form.querySelector('#picker-menu');
+        pickerMenu.hidden = true;
+        form.querySelector('#toggle-picker').setAttribute('aria-expanded', 'false');
+      }
+      scrollChat();
+    }
+    if (assigning) flash('任务已转派');
   } catch (error) {
     await handleError(error, form);
   } finally {
@@ -969,7 +1225,7 @@ async function locationChanged() {
   showRoute();
   if (route() === '/people') await fetchMembers();
   else if (isTrashRoute(route())) await fetchTrash();
-  else if (session && board && route() !== '/new') {
+  else if (session && board && route() !== '/new' && !route().startsWith('/task/')) {
     const shown = route();
     try {
       await refresh();
@@ -1008,18 +1264,31 @@ async function checkSession(refreshHome = false) {
     if (error.status === 401) await handleError(error);
   }
 }
-document.addEventListener('visibilitychange', () => { void checkSession(true); });
-window.addEventListener('online', () => { void checkSession(true); });
+const resume = () => { syncTaskLive(); void checkSession(true); };
+document.addEventListener('visibilitychange', resume);
+window.addEventListener('online', resume);
+window.addEventListener('offline', syncTaskLive);
+window.addEventListener('pagehide', () => { taskLive?.controller.abort(); taskLive = undefined; });
+window.addEventListener('pageshow', syncTaskLive);
 setInterval(() => { void checkSession(); }, 15_000);
 if (window.visualViewport) {
-  const resize = () => document.documentElement.style.setProperty('--keyboard',
-    Math.max(0, window.innerHeight - visualViewport.height - visualViewport.offsetTop) + 'px');
+  const resize = () => {
+    const follow = nearChatEnd(root.querySelector('.chat-thread'));
+    document.documentElement.style.setProperty('--viewport-top', Math.max(0, visualViewport.offsetTop) + 'px');
+    document.documentElement.style.setProperty('--viewport-height', visualViewport.height + 'px');
+    document.documentElement.style.setProperty('--keyboard',
+      Math.max(0, window.innerHeight - visualViewport.height - visualViewport.offsetTop) + 'px');
+    if (follow) requestAnimationFrame(scrollChat);
+  };
   visualViewport.addEventListener('resize', resize);
   visualViewport.addEventListener('scroll', resize);
+  resize();
 }
+
 try {
   if (session) {
-    await syncBinding({ id: session.binding, person: session.person.id }).catch(() => {});
+    const user = session;
+    await syncBinding({ id: user.binding, person: user.person.id }).catch(() => {});
     await refresh();
     showRoute();
     if (route() === '/people') await fetchMembers();
