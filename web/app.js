@@ -451,7 +451,8 @@ function detailMarkup(task, inTrash = false) {
     data-status="${e(task.status)}" data-assignee="${e(task.assignee)}">
     <header class="chat-header">
       <a class="chat-back" href="#/${inTrash ? 'trash' : ''}" aria-label="${inTrash ? '返回回收站' : '返回工作台'}">${icon('back')}</a>
-      <div class="chat-title"><h1 title="${e(task.title)}">${e(task.title)}</h1><div id="chat-facts">${chatFacts(task, inTrash)}</div></div>
+      <h1 class="chat-title" title="${e(task.title)}">${e(task.title)}</h1>
+      <div id="chat-facts">${chatFacts(task, inTrash)}</div>
       <div id="chat-tools">${chatMenu(task, inTrash)}</div>
     </header>
     <section class="chat-thread" aria-label="任务对话" tabindex="0">
