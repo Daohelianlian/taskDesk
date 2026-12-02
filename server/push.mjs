@@ -1,6 +1,22 @@
 import { createHash } from 'node:crypto';
 import webpush from 'web-push';
 
+const oneLine = value => (value ?? '').replace(/\s+/gu, ' ').trim();
+
+export function taskNotice(task, action) {
+  const event = task.events.at(-1);
+  const assignment = event.kind === 'created' || event.kind === 'assign';
+  const content = assignment ? { text: task.description, attachments: task.attachments } : event;
+  const title = oneLine(task.title) || '任务提醒';
+  const description = oneLine(content.text);
+  const characters = Array.from(description);
+  const preview = characters.length > 120 ? characters.slice(0, 119).join('') + '…' : description;
+  return {
+    title: action ? `${action} · ${title}` : title,
+    body: preview || (content.attachments?.length ? '打开任务查看附件。' : '打开任务查看详情。'),
+  };
+}
+
 export function endpointHash(endpoint) {
   return createHash('sha256').update(endpoint).digest('hex');
 }

@@ -7,7 +7,7 @@ import { rateLimit } from 'express-rate-limit';
 import { openStore } from './store.mjs';
 import { departmentKey, departments, initializeAccounts, installAccounts, publicPerson, writeLock } from './accounts.mjs';
 import { createMedia, describeTitle, installTranscription } from './media.mjs';
-import { createPush, endpointHash, validateSubscription } from './push.mjs';
+import { createPush, endpointHash, taskNotice, validateSubscription } from './push.mjs';
 
 const env = process.env;
 const app = express();
@@ -75,9 +75,10 @@ api.get('/board', async (req, res) => {
     badge: badgeFor(tasks, person.id), pushKey: push.publicKey, pushEnabled: bound, tasks });
 });
 
-function notify(person, title, task) {
+function notify(person, task, action) {
   const eventId = task.id + '-' + task.version;
-  void push.send(person, title, '打开 TaskDesk 查看。', task.id, eventId)
+  const { title, body } = taskNotice(task, action);
+  void push.send(person, title, body, task.id, eventId)
     .catch(error => console.warn('通知处理失败', error.code || error.name));
 }
 
@@ -175,19 +176,19 @@ api.post('/tasks', (req, res, next) => {
     await media.discard(req);
     return next(error);
   }
-  notify(task.assignee, '你有一条新任务', task);
+  notify(task.assignee, task);
   res.status(201).json({ task });
 });
 
 // 每种动作声明允许的操作人和需要通知的收件人。
 const transitions = {
   start: { from: ['todo', 'returned', 'blocked'], to: 'doing', actor: 'assignee' },
-  block: { from: ['todo', 'doing', 'returned'], to: 'blocked', actor: 'assignee', note: true, notice: ['creator', '有任务需要你跟进'] },
-  reply: { from: ['blocked'], to: 'blocked', actor: 'creator', note: true, notice: ['assignee', '发起人补充了任务说明'] },
-  submit: { from: ['todo', 'doing', 'blocked', 'returned'], to: 'review', actor: 'assignee', note: true, notice: ['reviewer', '有新任务待你确认'] },
-  approve: { from: ['review'], to: 'done', actor: 'reviewer', notice: ['assignee', '你的任务已确认完成'] },
-  return: { from: ['review'], to: 'returned', actor: 'reviewer', note: true, notice: ['assignee', '一项任务被退回，待你修改'] },
-  assign: { from: ['todo', 'doing', 'blocked', 'returned', 'review'], to: 'todo', actor: 'manager', notice: ['assignee', '你有一条转派任务'] },
+  block: { from: ['todo', 'doing', 'returned'], to: 'blocked', actor: 'assignee', note: true, notice: ['creator', '待跟进'] },
+  reply: { from: ['blocked'], to: 'blocked', actor: 'creator', note: true, notice: ['assignee', '补充说明'] },
+  submit: { from: ['todo', 'doing', 'blocked', 'returned'], to: 'review', actor: 'assignee', note: true, notice: ['reviewer', '交稿待确认'] },
+  approve: { from: ['review'], to: 'done', actor: 'reviewer', notice: ['assignee', '已完成'] },
+  return: { from: ['review'], to: 'returned', actor: 'reviewer', note: true, notice: ['assignee', '退回修改'] },
+  assign: { from: ['todo', 'doing', 'blocked', 'returned', 'review'], to: 'todo', actor: 'manager', notice: ['assignee', '转派任务'] },
 };
 
 function validateAction(task, person, version, action) {
@@ -231,7 +232,7 @@ api.post('/tasks/:id/actions', media.upload, async (req, res, next) => {
     await media.discard(req);
     return next(error);
   }
-  if (action.notice) notify(task[action.notice[0]], action.notice[1], task);
+  if (action.notice) notify(task[action.notice[0]], task, action.notice[1]);
   res.json({ task });
 });
 

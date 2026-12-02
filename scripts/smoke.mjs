@@ -11,7 +11,7 @@ import { crc32, deflateSync, inflateSync } from 'node:zlib';
 import qiniu from 'qiniu';
 import webpush from 'web-push';
 import { createMedia } from '../server/media.mjs';
-import { createPush } from '../server/push.mjs';
+import { createPush, taskNotice } from '../server/push.mjs';
 import { optimizeImage } from '../web/lossless.js';
 
 const root = new URL('../', import.meta.url);
@@ -42,15 +42,23 @@ const asr = createServer(async (req, res) => {
 asr.listen(0, '127.0.0.1');
 await once(asr, 'listening');
 const vapid = webpush.generateVAPIDKeys();
-const child = spawn(process.execPath, ['server/main.mjs'], { cwd: root, env: {
-  ...process.env, TASKDESK_PORT: '0', TASKDESK_STORE: 'file', TASKDESK_DATA_DIR: directory,
-  TASKDESK_ENABLE_DEMO: '0', TASKDESK_ATTACHMENT_STORE: 'local',
-  TASKDESK_INITIAL_ADMIN_PASSWORD: adminInitial,
-  TASKDESK_INITIAL_OWNER_PHONE: '', TASKDESK_INITIAL_OWNER_PASSWORD: '',
-  TASKDESK_INITIAL_LEAD_PHONE: '', TASKDESK_INITIAL_LEAD_PASSWORD: '',
-  TASKDESK_DASHSCOPE_ENDPOINT: `http://127.0.0.1:${asr.address().port}/asr`,
-  TASKDESK_DASHSCOPE_API_KEY: 'mock-only', TASKDESK_VAPID_PUBLIC: vapid.publicKey, TASKDESK_VAPID_PRIVATE: vapid.privateKey,
-} });
+const capturePush = `import webpush from ${JSON.stringify(import.meta.resolve('web-push'))};
+webpush.sendNotification = async (_subscription, payload) => process.send(JSON.parse(payload));`;
+const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(capturePush), 'server/main.mjs'], {
+  cwd: root,
+  stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  env: {
+    ...process.env, TASKDESK_PORT: '0', TASKDESK_STORE: 'file', TASKDESK_DATA_DIR: directory,
+    TASKDESK_ENABLE_DEMO: '0', TASKDESK_ATTACHMENT_STORE: 'local',
+    TASKDESK_INITIAL_ADMIN_PASSWORD: adminInitial,
+    TASKDESK_INITIAL_OWNER_PHONE: '', TASKDESK_INITIAL_OWNER_PASSWORD: '',
+    TASKDESK_INITIAL_LEAD_PHONE: '', TASKDESK_INITIAL_LEAD_PASSWORD: '',
+    TASKDESK_DASHSCOPE_ENDPOINT: `http://127.0.0.1:${asr.address().port}/asr`,
+    TASKDESK_DASHSCOPE_API_KEY: 'mock-only', TASKDESK_VAPID_PUBLIC: vapid.publicKey, TASKDESK_VAPID_PRIVATE: vapid.privateKey,
+  },
+});
+const notices = [];
+child.on('message', notice => notices.push(notice));
 let base;
 const sessions = new Map();
 async function request(path, { person, token = sessions.get(person)?.token, method = 'GET', body, status = 200, userAgent } = {}) {
@@ -67,6 +75,19 @@ async function request(path, { person, token = sessions.get(person)?.token, meth
   if (response.status === 200) return Buffer.from(await response.arrayBuffer());
 }
 const post = (path, person, body, status = 200) => request(path, { person, method: 'POST', body, status });
+const subscriptionFor = device => ({ endpoint: 'https://web.push.apple.com/smoke-' + device,
+  keys: { p256dh: 'a'.repeat(87), auth: 'a'.repeat(22) } });
+async function verifyTaskNotice(taskId, version, recipient, title, body) {
+  const eventId = `${taskId}-${version}`;
+  const signal = AbortSignal.timeout(5000);
+  let notice;
+  while (!(notice = notices.find(item => item.eventId === eventId))) {
+    await once(child, 'message', { signal });
+  }
+  const { person, binding } = sessions.get(recipient);
+  assert.deepEqual([notice.person, notice.binding, notice.taskId, notice.title, notice.body],
+    [person.id, binding, taskId, title, body]);
+}
 const iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148';
 async function login(person, secret = password, currentDevice = randomUUID(), userAgent, ipad = false) {
   const value = await request('/session', { method: 'POST', userAgent, body: { phone: phones[person], password: secret, device: currentDevice, ipad } });
@@ -134,12 +155,17 @@ try {
   assert.equal((await request('/accounts', { person: 'owner' })).people.find(person => person.id === zhou).group, '针织组');
   assert.deepEqual(new Set((await request('/board', { person: 'lead' })).groups), new Set(['设计 Lab', '针织组']));
 
+  for (const recipient of ['owner', 'lead', 'lin']) {
+    await post('/push/subscribe', recipient, subscriptionFor(recipient), 204);
+  }
+
   const picture = await readFile(new URL('web/icons/taskdesk-192.png', root));
-  const create = form({ id: randomUUID(), description: '绿色羽绒服袖口收窄。拍照交稿。', assignee: lin });
+  const create = form({ id: randomUUID(), description: '绿色羽绒服袖口收窄。\n  拍照交稿。', assignee: lin });
   create.append('files', new Blob([picture], { type: 'image/png' }), '样衣.png');
   const { task } = await post('/tasks', 'owner', create, 201);
   assert.equal(task.title, '绿色羽绒服袖口收窄');
   assert.equal(task.reviewer, 'owner');
+  await verifyTaskNotice(task.id, 1, 'lin', task.title, '绿色羽绒服袖口收窄。 拍照交稿。');
   assert.equal((await post('/tasks', 'owner', create)).task.id, task.id);
   const { task: other } = await post('/tasks', 'lead', form({ description: '短款羽绒服初稿', assignee: lin }), 201);
   const fileUrl = '/tasks/' + task.id + '/files/' + task.attachments[0].id;
@@ -156,14 +182,18 @@ try {
   await step('lin', 'block', 2, '等补一张照片');
   await step('owner', 'reply', 3, '照片已补');
   await step('lin', 'submit', 4, '已改完');
+  await verifyTaskNotice(task.id, 5, 'owner', `交稿待确认 · ${task.title}`, '已改完');
   assert.equal((await request('/board', { person: 'owner' })).badge, 1);
   assert.equal((await request('/board', { person: 'lead' })).badge, 0);
   await step('lead', 'approve', 5, '', 403);
   await step('owner', 'return', 5, '', 400);
   await step('owner', 'return', 5, '请保持两边对称');
+  await verifyTaskNotice(task.id, 6, 'lin', `退回修改 · ${task.title}`, '请保持两边对称');
   assert.equal((await request('/board', { person: 'lin' })).badge, 2);
   await step('lin', 'submit', 6, '已重新量过');
+  await verifyTaskNotice(task.id, 7, 'owner', `交稿待确认 · ${task.title}`, '已重新量过');
   assert.equal((await step('owner', 'approve', 7, '确认对称')).task.status, 'done');
+  await verifyTaskNotice(task.id, 8, 'lin', `已完成 · ${task.title}`, '确认对称');
   await post('/accounts/' + lin, 'owner', { kind: 'disable' }, 409);
   await step('lead', 'assign', 1, '', 200, other.id, { assignee: zhou });
   await post('/accounts/' + lin, 'owner', { kind: 'disable' });
@@ -224,7 +254,7 @@ try {
   assert.match(lastAsr.input.messages[0].content[0].input_audio.data, /^data:audio\/mp4;base64,/);
 
   const old = await login('owner', password, device);
-  const subscription = { endpoint: 'https://web.push.apple.com/smoke-device', keys: { p256dh: 'a'.repeat(87), auth: 'a'.repeat(22) } };
+  const subscription = subscriptionFor('device');
   await post('/push/subscribe', 'owner', subscription, 204);
   assert.equal((await request('/board', { person: 'owner' })).pushEnabled, true);
   const mobile = await login('owner', password, randomUUID(), iphone);
@@ -253,12 +283,12 @@ try {
   await post('/session/logout', 'lead', undefined, 204);
   await request('/board', { token: next.token, status: 401 });
 
-  await verifyPush(old, next);
-  await verifyWorker(old, next, task.id);
+  const notice = await verifyPush(old, next, task);
+  await verifyWorker(old, next, notice);
   await verifyCompression(picture);
   await verifyQiniu();
   await verifyQiniuPublic(picture);
-  console.log('通过：部门管理、密码重置、设备会话、派单验收、回收站权限与恢复、通知隔离和七牛附件。');
+  console.log('通过：部门管理、密码重置、设备会话、派单验收、回收站权限与恢复、通知内容与隔离和七牛附件。');
 } finally {
   if (child.exitCode === null) {
     child.kill();
@@ -268,7 +298,13 @@ try {
   await rm(directory, { recursive: true, force: true });
 }
 
-async function verifyPush(old, next) {
+async function verifyPush(old, next, task) {
+  const { title, body } = taskNotice(task);
+  assert.equal(title, '绿色羽绒服袖口收窄');
+  assert.equal(body, '绿色羽绒服袖口收窄。 拍照交稿。');
+  assert.equal(taskNotice({ ...task, description: '' }).body, '打开任务查看附件。');
+  assert.equal(taskNotice({ ...task, description: '🧵'.repeat(121) }).body, '🧵'.repeat(119) + '…');
+
   const subscriptions = [
     { hash: 'before', binding: old.binding, person: 'owner', token: 'expired', subscription: 'old' },
     { hash: 'after', binding: next.binding, person: 'lead', token: 'current', subscription: 'new' },
@@ -283,15 +319,16 @@ async function verifyPush(old, next) {
   try {
     const push = createPush(store, { TASKDESK_VAPID_PUBLIC: vapid.publicKey, TASKDESK_VAPID_PRIVATE: vapid.privateKey }, async () => 1,
       async token => token === 'current' ? { person: { id: 'lead' }, session: { id: next.binding } } : undefined);
-    await push.send('owner', '旧账号', '', null, 'e1');
-    await push.send('lead', '新账号', '', null, 'e2');
+    await push.send('owner', title, body, task.id, 'e1');
+    await push.send('lead', title, body, task.id, 'e2');
     assert.equal(calls.length, 1);
     assert.equal(calls[0].person, 'lead');
     assert.equal(calls[0].binding, next.binding);
+    return calls[0];
   } finally { webpush.sendNotification = send; }
 }
 
-async function verifyWorker(old, next, taskId) {
+async function verifyWorker(old, next, notice) {
   const events = {};
   const records = new Map();
   const shown = [];
@@ -323,12 +360,12 @@ async function verifyWorker(old, next, taskId) {
   const fire = (type, detail) => new Promise(resolve => { events[type]({ ...detail, waitUntil: resolve }); });
   const bind = value => fire('message', { data: { type: 'taskdesk-bind', value }, ports: [] });
   const push = (account, eventId) => fire('push', { data: { json: () =>
-    ({ person: account.person.id, binding: account.binding, taskId, title: account.person.id, badge: 2, stamped: Date.now(), eventId }) } });
+    ({ ...notice, person: account.person.id, binding: account.binding, eventId }) } });
   await bind({ id: old.binding, person: old.person.id });
   await push(old, 'one');
   await push(old, 'one');
   assert.equal(shown.length, 1);
-  assert.equal(badge, 2);
+  assert.equal(badge, notice.badge);
   await bind({ id: next.binding, person: next.person.id });
   assert.equal(shown[0].closed, true);
   assert.equal(badge, 0);
@@ -336,7 +373,10 @@ async function verifyWorker(old, next, taskId) {
   assert.equal(shown.length, 1);
   await push(next, 'two');
   assert.equal(shown.length, 2);
-  assert.equal(badge, 2);
+  assert.equal(shown[1].title, notice.title);
+  assert.equal(shown[1].body, notice.body);
+  assert.equal(shown[1].data.id, notice.taskId);
+  assert.equal(badge, notice.badge);
   invalidated.add(next.binding);
   await push(next, 'after-replacement');
   assert.equal(shown.length, 2);
