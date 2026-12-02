@@ -163,8 +163,27 @@ details.panel[open] { padding-bottom: 16px; }
 .task-facts { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 12px 0; }
 .task-facts > div { min-width: 0; }
 .task-facts dd { margin: 2px 0 0; font-size: .875rem; font-weight: 650; overflow-wrap: anywhere; }
-.task-assign form { align-items: end; gap: 8px 12px; }
-.task-assign button { justify-self: end; }
+.assign-dialog {
+  width: min(440px, calc(100% - 32px)); max-height: calc(100% - 32px); padding: 0;
+  border: 1px solid var(--rule); border-radius: 8px; color: var(--ink); background: var(--surface);
+  box-shadow: 0 16px 48px #29231f30; overscroll-behavior: contain;
+}
+.assign-dialog::backdrop { background: #29231f70; }
+.assign-dialog form { padding: clamp(16px, 4vw, 24px); }
+.assign-dialog .actions { justify-content: flex-end; }
+.assign-people { max-height: min(340px, 48vh); overflow: auto; overscroll-behavior: contain; }
+.assign-group { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.assign-group + .assign-group { margin-top: 10px; }
+.assign-group legend { padding: 0 8px; overflow-wrap: anywhere; }
+.assign-person {
+  display: flex; align-items: center; gap: 9px; min-height: 44px; padding: 6px 8px;
+  border: 1px solid transparent; border-radius: 5px; cursor: pointer;
+}
+.assign-person:hover { background: var(--paper); }
+.assign-person:has(:checked) { border-color: var(--rule); background: var(--wine-wash); }
+.assign-person input { flex: 0 0 auto; margin: 0; width: 16px; height: 16px; accent-color: var(--wine); }
+.assign-person span { overflow-wrap: anywhere; }
+.assign-person .meta { flex: 0 0 auto; margin-inline-start: auto; }
 .task-timeline { margin-top: 14px; }
 .task-timeline > li { position: relative; padding-inline-start: 22px; }
 .task-timeline > li:not(:last-child) { padding-bottom: 14px; }
@@ -274,8 +293,6 @@ form { display: grid; gap: 14px; }
 }
 
 @media (min-width: 620px) {
-  .task-assign form { grid-template-columns: minmax(0, 1fr) auto; }
-  .task-assign .error { grid-column: 1 / -1; }
   .list-labels, .task-list .task-row {
     display: grid; grid-template-columns: minmax(0, 1fr) minmax(94px, 19%) 72px 14px;
     align-items: center; gap: 14px;

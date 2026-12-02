@@ -225,12 +225,15 @@ function employees() {
 function workFor(id) {
   return board.tasks.filter(task => task.assignee === id && task.status !== 'done');
 }
-function employeeOptions(value = '', excluded = '') {
-  return board.groups.map(group => {
-    const list = employees().filter(person => person.group === group && person.id !== excluded);
-    if (!list.length) return '';
-    return `<optgroup label="${e(group)}">${list.map(person =>
-      `<option value="${e(person.id)}"${person.id === value ? ' selected' : ''}>${e(person.name)} · ${workFor(person.id).length} 项未完成</option>`).join('')}</optgroup>`;
+function employeeGroups(excluded) {
+  const available = employees().filter(person => person.id !== excluded);
+  return board.groups.map(group => ({ group, people: available.filter(person => person.group === group) }))
+    .filter(entry => entry.people.length);
+}
+function employeeOptions(value = '') {
+  return employeeGroups().map(({ group, people }) => {
+    const options = people.map(person => `<option value="${e(person.id)}"${person.id === value ? ' selected' : ''}>${e(person.name)} · ${workFor(person.id).length} 项未完成</option>`).join('');
+    return `<optgroup label="${e(group)}">${options}</optgroup>`;
   }).join('');
 }
 
@@ -383,28 +386,39 @@ function taskTimeline(task) {
   </section>`;
 }
 
+function assignDialog(task) {
+  const groups = employeeGroups(task.assignee);
+  const choices = groups.map(({ group, people }) => `<fieldset class="assign-group"><legend class="meta">${e(group)}</legend>
+    ${people.map(person => `<label class="assign-person"><input type="radio" name="assignee" value="${e(person.id)}" required>
+      <span>${e(person.name)}</span><span class="meta">${workFor(person.id).length} 项未完成</span></label>`).join('')}</fieldset>`).join('');
+  return `<dialog id="assign-dialog" class="assign-dialog" aria-labelledby="assign-heading">
+    <form id="assign" data-task="${e(task.id)}">
+      <h2 id="assign-heading" tabindex="-1" autofocus>选择新执行人</h2>
+      <input type="hidden" name="version" value="${task.version}">
+      ${choices ? `<div class="assign-people">${choices}</div>` : '<p class="meta">暂无其他在岗员工</p>'}
+      <p class="error" role="alert"></p>
+      <div class="actions"><button class="secondary" type="button" id="cancel-assign">${choices ? '取消' : '关闭'}</button>
+        ${choices ? '<button class="primary" type="submit">确认转派</button>' : ''}</div>
+    </form></dialog>`;
+}
+
 function detailMarkup(task, inTrash = false) {
   const backLink = inTrash ? backToTrash : back;
   if (!task) return `<main class="page">${backLink}<h1>找不到这项任务</h1></main>`;
   const facts = [['派单人', personName(task.creator)], ['执行人', personName(task.assignee)]];
   if (task.reviewer !== task.creator) facts.push(['验收人', personName(task.reviewer)]);
   if (task.due) facts.push(['截止日期', task.due]);
-  const assign = !inTrash && manager() && task.status !== 'done' ? `<section class="panel task-assign" aria-labelledby="task-assign-heading">
-    <h2 id="task-assign-heading">转派任务</h2>
-    <form id="assign" data-task="${e(task.id)}">
-      <input type="hidden" name="version" value="${task.version}">
-      <label class="field">新执行人<select name="assignee" required><option value="">选择在岗员工</option>${employeeOptions('', task.assignee)}</select></label>
-      <button class="secondary">确认转派</button><p class="error" role="alert"></p>
-    </form></section>` : '';
+  const canAssign = !inTrash && manager() && task.status !== 'done';
   const visibility = manager() ? `<form id="task-visibility" data-task="${e(task.id)}"><div class="actions">
     <button class="${inTrash ? 'secondary' : 'danger'}" name="kind" value="${inTrash ? 'restore' : 'delete'}">${inTrash ? '恢复任务' : '删除任务'}</button>
+    ${canAssign ? '<button class="secondary" type="button" id="open-assign" aria-haspopup="dialog" aria-controls="assign-dialog">转派任务</button>' : ''}
     </div><p class="error" role="alert"></p></form>` : '';
   return `<main class="page">${backLink}<section class="panel task-head"><div class="heading"><h1>${e(task.title)}</h1>${badge(task.status)}</div>
     <dl class="task-facts">${facts.map(([label, value]) => `<div><dt class="meta">${label}</dt><dd>${e(value)}</dd></div>`).join('')}</dl>
     ${inTrash ? `<p class="meta">${meta(task.deletedBy ? personName(task.deletedBy) + '删除' : '已删除', deletedTime.format(new Date(task.deletedAt)))}</p>` : ''}
     ${task.description ? `<p class="description">${e(task.description)}</p>` : ''}${fileMarkup(task, task.attachments)}${visibility}
   </section>
-  ${inTrash ? '' : taskActions(task)}${assign}${taskTimeline(task)}
+  ${inTrash ? '' : taskActions(task)}${taskTimeline(task)}${canAssign ? assignDialog(task) : ''}
   </main>`;
 }
 
@@ -779,6 +793,9 @@ function release(event, cancelled = false) {
 root.addEventListener('pointerup', event => release(event));
 root.addEventListener('pointercancel', event => release(event, true));
 root.addEventListener('contextmenu', event => { if (event.target.closest('#hold')) event.preventDefault(); });
+root.addEventListener('cancel', event => {
+  if (event.target.id === 'assign-dialog' && pendingForm?.id === 'assign') event.preventDefault();
+}, true);
 
 root.addEventListener('click', async event => {
   const link = event.target.closest('a[href^="#"]');
@@ -809,6 +826,16 @@ root.addEventListener('click', async event => {
   }
   const { tab: selected, picker: target, remove, file, transcribe: voice } = button.dataset;
   try {
+    if (button.id === 'open-assign') {
+      if (pendingForm) return;
+      if (recorder || pressing) return flash('请先结束录音');
+      const dialog = root.querySelector('#assign-dialog');
+      dialog.querySelector('form').reset();
+      dialog.querySelector('.error').textContent = '';
+      button.focus({ preventScroll: true });
+      dialog.showModal();
+    }
+    if (button.id === 'cancel-assign') button.closest('dialog').close();
     if (selected && selected !== tab) {
       tab = selected;
       root.querySelector('#board-task-list').innerHTML = boardTaskView().list;
@@ -924,8 +951,11 @@ root.addEventListener('submit', async event => {
     if (creating) newDraft = draft();
     else actionDraft = draft();
     if (creating) navigate('/task/' + result.task.id, true);
-    else showRoute();
-    flash(creating ? '任务已派发' : '任务已更新');
+    else {
+      showRoute();
+      if (assigning) root.querySelector('#open-assign')?.focus({ preventScroll: true });
+    }
+    flash(creating ? '任务已派发' : assigning ? '任务已转派' : '任务已更新');
     void refresh().catch(() => {});
   } catch (error) {
     await handleError(error, form);
@@ -941,7 +971,10 @@ async function locationChanged() {
   else if (isTrashRoute(route())) await fetchTrash();
   else if (session && board && route() !== '/new') {
     const shown = route();
-    try { await refresh(); if (shown === route() && !pendingForm && document.activeElement?.tagName !== 'TEXTAREA') showRoute(); }
+    try {
+      await refresh();
+      if (shown === route() && !pendingForm && !root.querySelector('#assign-dialog[open]') && document.activeElement?.tagName !== 'TEXTAREA') showRoute();
+    }
     catch (error) { if (error.status === 401) await handleError(error); }
   }
 }
