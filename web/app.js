@@ -53,6 +53,7 @@ const meta = (...parts) => parts.filter(Boolean).map(e).join(' · ');
 const calendar = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
 const deletedTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 const eventTime = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const chatClock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const icons = {
   board: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/>',
   people: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/>',
@@ -422,13 +423,25 @@ function chatEvent(task, event) {
   const time = `<time datetime="${e(event.at)}">${eventTime.format(new Date(event.at))}</time>`;
   const name = e(personName(event.by));
   if (!content.text && !content.attachments?.length) {
-    return `<li class="chat-system">${name} · ${action} · ${time}</li>`;
+    return `<li class="chat-system">${name} · ${action}<span class="visually-hidden"> · ${time}</span></li>`;
   }
   return `<li class="chat-message ${own ? 'chat-own' : ''}">
-    <span class="avatar" aria-hidden="true">${e([...personName(event.by)][0])}</span>
-    <div class="chat-entry"><div class="meta">${name} · ${time}</div>
-      <div class="chat-bubble">${action ? `<strong class="chat-action">${action}</strong>` : ''}
-        ${content.text ? `<p class="description">${e(content.text)}</p>` : ''}${fileMarkup(task, content.attachments || [])}</div></div></li>`;
+    <span class="avatar" title="${name}" aria-hidden="true">${e([...personName(event.by)][0])}</span>
+    <span class="visually-hidden">${name} · ${time}</span>
+    <div class="chat-entry chat-bubble">${action ? `<strong class="chat-action">${action}</strong>` : ''}
+      ${content.text ? `<p class="description">${e(content.text)}</p>` : ''}${fileMarkup(task, content.attachments || [])}</div></li>`;
+}
+
+function chatEventsMarkup(task, events, start = 0) {
+  const today = new Date().toDateString();
+  return events.slice(start).map((event, index) => {
+    const date = new Date(event.at);
+    const priorEvent = events[start + index - 1];
+    const previous = priorEvent && new Date(priorEvent.at);
+    const newGroup = !previous || date.toDateString() !== previous.toDateString() || date - previous >= 5 * 60_000;
+    const label = newGroup && (date.toDateString() === today ? chatClock : eventTime).format(date);
+    return (label ? `<li class="chat-time"><time datetime="${e(event.at)}">${label}</time></li>` : '') + chatEvent(task, event);
+  }).join('');
 }
 
 function chatComposer(task) {
@@ -445,7 +458,7 @@ function chatComposer(task) {
     <div class="chat-input-row">
       <button class="chat-tool" id="switch-chat-input" type="button" aria-label="切换到语音">${icon('voice')}</button>
       <div class="chat-input-field">
-        <textarea name="note" aria-label="输入消息" rows="1" maxlength="2000" placeholder="输入消息">${e(actionDraft.note)}</textarea>
+        <div class="chat-text-entry" data-value="${e(actionDraft.note)}"><textarea name="note" aria-label="输入消息" rows="1" maxlength="2000" placeholder="输入消息">${e(actionDraft.note)}</textarea></div>
         <button class="chat-tool" id="chat-dictate" type="button" aria-label="语音转文字">${icon('mic')}</button>
         <button type="button" id="chat-hold" class="hold" hidden>按住说话</button>
       </div>
@@ -485,7 +498,7 @@ function detailMarkup(task, inTrash = false) {
       <div id="chat-tools">${chatMenu(task, inTrash)}</div>
     </header>
     <section class="chat-thread" aria-label="任务对话" tabindex="0">
-      <ol class="chat-events" role="log" aria-live="polite">${events.map(event => chatEvent(task, event)).join('')}</ol>
+      <ol class="chat-events" role="log" aria-live="polite">${chatEventsMarkup(task, events)}</ol>
     </section>
     ${!inTrash && canChat(task) ? chatComposer(task) : ''}
     ${!inTrash && canAssign(task) ? assignDialog(task) : ''}
@@ -640,13 +653,6 @@ function observeChatImages() {
   }
 }
 
-function sizeChatInput() {
-  const field = root.querySelector('.chat-composer textarea');
-  if (!field || field.hidden) return;
-  field.style.height = '';
-  field.style.height = field.scrollHeight + 2 + 'px';
-}
-
 const chatHoldLabel = mode => mode === 'dictate' ? '按住转文字' : '按住说话';
 const hasChatDraft = () => Boolean(actionDraft.note?.trim() || actionDraft.files.length);
 const microphoneBusy = () => Boolean(recorder || pressing || openingMic || chatDictation);
@@ -661,13 +667,15 @@ function updateChatInput() {
     toggle.setAttribute('aria-label', label);
     toggle.innerHTML = icon(typing ? 'voice' : 'keyboard');
   }
-  form.elements.note.hidden = !typing;
+  const field = form.elements.note;
+  const entry = field.parentElement;
+  entry.hidden = !typing;
+  if (entry.dataset.value !== field.value) entry.dataset.value = field.value;
   form.querySelector('#chat-dictate').hidden = !typing;
   const hold = form.querySelector('#chat-hold');
   hold.hidden = typing;
   if (!microphoneBusy()) hold.textContent = chatHoldLabel(chatInput);
   form.querySelector('#send-chat').hidden = !typing || (chatKind === 'message' && !hasChatDraft());
-  sizeChatInput();
 }
 
 function setChatInput(mode, focus = false) {
@@ -723,7 +731,7 @@ function updateChatTask(task, people = []) {
   const thread = view.querySelector('.chat-thread');
   const follow = nearChatEnd(thread);
   const start = Number(view.dataset.events);
-  view.querySelector('.chat-events').insertAdjacentHTML('beforeend', task.events.slice(start).map(event => chatEvent(task, event)).join(''));
+  view.querySelector('.chat-events').insertAdjacentHTML('beforeend', chatEventsMarkup(task, task.events, start));
   view.dataset.events = task.events.length;
   view.dataset.version = task.version;
   const waitingCaptions = view.querySelectorAll('[data-caption-file]:not([data-caption-ready])');
@@ -1133,9 +1141,7 @@ root.addEventListener('input', event => {
   if (field.form?.id === 'new-task') newDraft[field.name] = field.value;
   if (field.form?.id === 'task-action' && field.name === 'note') {
     actionDraft.note = field.value;
-    const follow = nearChatEnd(root.querySelector('.chat-thread'));
     updateChatInput();
-    if (follow) scrollChat();
   }
 });
 root.addEventListener('compositionstart', event => { composingField = event.target; });
@@ -1493,19 +1499,89 @@ window.addEventListener('offline', syncTaskLive);
 window.addEventListener('pagehide', () => { discardRecording(); taskLive?.controller.abort(); taskLive = undefined; });
 window.addEventListener('pageshow', syncTaskLive);
 setInterval(() => { void checkSession(); }, 15_000);
-if (window.visualViewport) {
-  const resize = () => {
-    const follow = nearChatEnd(root.querySelector('.chat-thread'));
-    document.documentElement.style.setProperty('--viewport-top', Math.max(0, visualViewport.offsetTop) + 'px');
-    document.documentElement.style.setProperty('--viewport-height', visualViewport.height + 'px');
-    document.documentElement.style.setProperty('--keyboard',
-      Math.max(0, window.innerHeight - visualViewport.height - visualViewport.offsetTop) + 'px');
-    if (follow) requestAnimationFrame(scrollChat);
-  };
-  visualViewport.addEventListener('resize', resize);
-  visualViewport.addEventListener('scroll', resize);
-  resize();
+function watchKeyboardViewport() {
+  const viewport = window.visualViewport;
+  if (!viewport) return;
+  const page = document.documentElement;
+  const touchScreen = matchMedia('(any-pointer: coarse)');
+  const minimumKeyboardHeight = 96;
+  let restingHeight = window.innerHeight;
+  let layoutWidth = window.innerWidth;
+  let previous;
+  let frame = 0;
+  let offsetUntil = 0;
+  let touchingComposer = false;
+  let settleTimer = 0;
+
+  function measure() {
+    frame = 0;
+    if (touchingComposer || settleTimer || Math.abs(viewport.scale - 1) > .02) return;
+    const innerHeight = window.innerHeight;
+    const height = Math.min(innerHeight, Math.round(viewport.height));
+    const gap = innerHeight - height;
+    if (layoutWidth !== window.innerWidth) {
+      layoutWidth = window.innerWidth;
+      restingHeight = innerHeight;
+    }
+    const editing = document.activeElement?.matches('textarea, input:not([type]), input[type="text"], input[type="tel"], input[type="password"]');
+    const open = gap >= minimumKeyboardHeight || (touchScreen.matches && (editing || previous?.open) &&
+      restingHeight - height >= minimumKeyboardHeight);
+    if (!open && !editing) restingHeight = innerHeight;
+    const top = open ? Math.max(0, Math.min(gap, Math.round(viewport.offsetTop))) : 0;
+    const bottom = open ? gap - top : 0;
+    if (previous?.height === height && previous.top === top && previous.bottom === bottom && previous.open === open) return;
+    const thread = root.querySelector('.chat-thread');
+    const follow = previous?.height !== height && nearChatEnd(thread);
+    if (previous?.top !== top) page.style.setProperty('--viewport-top', top + 'px');
+    if (previous?.height !== height) page.style.setProperty('--viewport-height', height + 'px');
+    if (previous?.bottom !== bottom) page.style.setProperty('--keyboard', bottom + 'px');
+    if (previous?.open !== open) page.toggleAttribute('data-keyboard-open', open);
+    previous = { height, top, bottom, open };
+    if (follow) requestAnimationFrame(() => { if (thread.isConnected) thread.scrollTop = thread.scrollHeight; });
+  }
+
+  function queue() {
+    if (!frame && !touchingComposer && !settleTimer) frame = requestAnimationFrame(measure);
+  }
+
+  function resize() {
+    if (touchingComposer || settleTimer) return;
+    offsetUntil = performance.now() + 160;
+    queue();
+  }
+
+  function endTouch(event) {
+    if (!touchingComposer || event.touches.length) return;
+    touchingComposer = false;
+    // WebKit can report transient viewport sizes while the focused input is dragged.
+    settleTimer = setTimeout(() => { settleTimer = 0; resize(); }, 100);
+  }
+
+  root.addEventListener('touchstart', event => {
+    if (previous?.open && event.target.closest('.chat-composer')) {
+      clearTimeout(settleTimer);
+      settleTimer = 0;
+      touchingComposer = true;
+    }
+  }, { passive: true });
+  window.addEventListener('touchend', endTouch, { passive: true });
+  window.addEventListener('touchcancel', endTouch, { passive: true });
+  viewport.addEventListener('resize', resize);
+  viewport.addEventListener('scroll', () => { if (performance.now() < offsetUntil) queue(); });
+  window.addEventListener('resize', resize);
+  document.addEventListener('focusin', resize);
+  document.addEventListener('focusout', resize);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      touchingComposer = false;
+      clearTimeout(settleTimer);
+      settleTimer = 0;
+    } else resize();
+  });
+  measure();
 }
+
+watchKeyboardViewport();
 
 function updateDraftSnapshot() {
   const drafts = [newDraft, actionDraft];
