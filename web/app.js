@@ -1509,7 +1509,7 @@ function watchKeyboardViewport() {
   let layoutWidth = window.innerWidth;
   let previous;
   let frame = 0;
-  let offsetUntil = 0;
+  let focusTimer = 0;
   let touchingComposer = false;
   let settleTimer = 0;
 
@@ -1517,8 +1517,9 @@ function watchKeyboardViewport() {
     frame = 0;
     if (touchingComposer || settleTimer || Math.abs(viewport.scale - 1) > .02) return;
     const innerHeight = window.innerHeight;
-    const height = Math.min(innerHeight, Math.round(viewport.height));
-    const gap = innerHeight - height;
+    const height = Math.round(viewport.height);
+    if (height <= 0) return;
+    const gap = Math.max(0, innerHeight - height);
     if (layoutWidth !== window.innerWidth) {
       layoutWidth = window.innerWidth;
       restingHeight = innerHeight;
@@ -1527,8 +1528,10 @@ function watchKeyboardViewport() {
     const open = gap >= minimumKeyboardHeight || (touchScreen.matches && (editing || previous?.open) &&
       restingHeight - height >= minimumKeyboardHeight);
     if (!open && !editing) restingHeight = innerHeight;
-    const top = open ? Math.max(0, Math.min(gap, Math.round(viewport.offsetTop))) : 0;
-    const bottom = open ? gap - top : 0;
+    // Safari 聚焦输入框时也可能滚动文档，聊天区域需要按文档坐标对齐。
+    const pageTop = Number.isFinite(viewport.pageTop) ? viewport.pageTop : window.scrollY + viewport.offsetTop;
+    const top = Math.max(0, Math.round(pageTop));
+    const bottom = open ? Math.max(0, gap - Math.max(0, Math.round(viewport.offsetTop))) : 0;
     if (previous?.height === height && previous.top === top && previous.bottom === bottom && previous.open === open) return;
     const thread = root.querySelector('.chat-thread');
     const follow = previous?.height !== height && nearChatEnd(thread);
@@ -1544,17 +1547,17 @@ function watchKeyboardViewport() {
     if (!frame && !touchingComposer && !settleTimer) frame = requestAnimationFrame(measure);
   }
 
-  function resize() {
-    if (touchingComposer || settleTimer) return;
-    offsetUntil = performance.now() + 160;
+  function focusChanged() {
     queue();
+    clearTimeout(focusTimer);
+    focusTimer = setTimeout(queue, 350);
   }
 
   function endTouch(event) {
     if (!touchingComposer || event.touches.length) return;
     touchingComposer = false;
     // WebKit can report transient viewport sizes while the focused input is dragged.
-    settleTimer = setTimeout(() => { settleTimer = 0; resize(); }, 100);
+    settleTimer = setTimeout(() => { settleTimer = 0; queue(); }, 100);
   }
 
   root.addEventListener('touchstart', event => {
@@ -1566,17 +1569,19 @@ function watchKeyboardViewport() {
   }, { passive: true });
   window.addEventListener('touchend', endTouch, { passive: true });
   window.addEventListener('touchcancel', endTouch, { passive: true });
-  viewport.addEventListener('resize', resize);
-  viewport.addEventListener('scroll', () => { if (performance.now() < offsetUntil) queue(); });
-  window.addEventListener('resize', resize);
-  document.addEventListener('focusin', resize);
-  document.addEventListener('focusout', resize);
+  viewport.addEventListener('resize', queue);
+  viewport.addEventListener('scroll', queue);
+  window.addEventListener('resize', queue);
+  window.addEventListener('scroll', queue, { passive: true });
+  document.addEventListener('focusin', focusChanged);
+  document.addEventListener('focusout', focusChanged);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       touchingComposer = false;
       clearTimeout(settleTimer);
       settleTimer = 0;
-    } else resize();
+      clearTimeout(focusTimer);
+    } else queue();
   });
   measure();
 }

@@ -179,7 +179,10 @@ details.panel[open] { padding-bottom: 16px; }
 .assign-person input { flex: 0 0 auto; margin: 0; width: 16px; height: 16px; accent-color: var(--wine); }
 .assign-person span { overflow-wrap: anywhere; }
 .assign-person .meta { flex: 0 0 auto; margin-inline-start: auto; }
-.shell:has(.conversation) { top: var(--viewport-top, 0px); overflow: hidden; }
+.shell:has(.conversation) {
+  position: absolute; inset: var(--viewport-top, 0px) 0 auto; height: var(--viewport-height, 100%);
+  overflow: hidden; overflow: clip;
+}
 .workspace:has(.conversation) { height: 100%; min-height: 0; grid-template-rows: minmax(0, 1fr); }
 .workspace-body:has(.conversation) { min-height: 0; }
 .workspace-body:has(.conversation) > .top { display: none; }
