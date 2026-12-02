@@ -23,8 +23,12 @@ let teamGroup = '';
 let newDraft = draft();
 let actionDraft = draft();
 let chatKind = 'message';
+let chatInput = 'text';
+let chatDictation;
 let taskLive;
 let recorder;
+let openingMic = false;
+let recordingCancelled = false;
 let pressing;
 let pendingForm;
 let composingField;
@@ -57,6 +61,13 @@ const icons = {
   back: '<path d="m12 19-7-7 7-7m-7 7h14"/>',
   list: '<path d="M8 6h12M8 12h12M8 18h8M4 6h.01M4 12h.01M4 18h.01"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9m-8 12a2 2 0 0 0 4 0"/>',
+  mic: '<rect x="9" y="3" width="6" height="12" rx="3"/><path d="M6 11v1a6 6 0 0 0 12 0v-1m-6 7v3m-3 0h6"/>',
+  voice: '<path d="M4 10v4m4-7v10m4-13v16m4-13v10m4-7v4"/>',
+  keyboard: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01m3.3 0h.01m3.3 0h.01m3.3 0h.01M8 14h8"/>',
+  photo: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 17 4-4 3 3 4-5 5 6"/>',
+  camera: '<path d="M4 7h4l1.5-2h5L16 7h4a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="3"/>',
+  video: '<rect x="3" y="6" width="12" height="12" rx="2"/><path d="m15 10 6-3v10l-6-3"/>',
+  attachment: '<path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l8-8m-5 12 7-7"/>',
 };
 const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
 const brand = '<a class="brand" href="#/"><img src="./icons/taskdesk-192.png" alt="" width="36" height="36"><span><strong>TaskDesk</strong><small>服装设计部</small></span></a>';
@@ -154,6 +165,8 @@ function useSession(next, persist = true, expected) {
     newDraft = draft();
     actionDraft = draft();
     chatKind = 'message';
+    chatInput = 'text';
+    chatDictation = undefined;
     if (!next || previous?.binding !== next.binding) history.replaceState(null, '', '#/');
     if (persist) {
       if (next) localStorage.setItem(sessionKey, JSON.stringify(next));
@@ -357,9 +370,17 @@ function composeMarkup() {
 }
 
 function fileMarkup(task, files) {
-  return files.length ? `<div class="file-list">${files.map(file => `<div class="file-item">
-    <button class="secondary" type="button" data-file="${e(file.id)}" data-task="${e(task.id)}" data-type="${e(file.type)}" data-name="${e(file.name)}">查看 ${e(file.name || '附件')}</button>
-  </div>`).join('')}</div>` : '';
+  return files.length ? `<div class="file-list">${files.map(file => {
+    const audio = file.type?.startsWith('audio/');
+    const label = audio ? `${icon('voice')} 播放语音` : `查看 ${e(file.name || '附件')}`;
+    const play = `<button class="secondary" type="button" data-file="${e(file.id)}" data-task="${e(task.id)}"
+      data-type="${e(file.type)}" data-name="${e(file.name)}">${label}</button>`;
+    if (!audio) return `<div class="file-item">${play}</div>`;
+    const caption = !task.deletedAt || file.transcript ? `<button class="plain" type="button" data-caption-file="${e(file.id)}" data-task="${e(task.id)}"
+      aria-expanded="${Boolean(file.transcript)}"${file.transcript ? ' data-caption-ready="1"' : ''}>${file.transcript ? '收起文字' : '转文字'}</button>` : '';
+    return `<div class="file-item"><div class="chat-voice-row">${play}${caption}</div>
+      <p class="voice-caption"${file.transcript ? '' : ' hidden'}>${e(file.transcript)}</p></div>`;
+  }).join('')}</div>` : '';
 }
 
 function chatActions(task) {
@@ -411,19 +432,27 @@ function chatEvent(task, event) {
 }
 
 function chatComposer(task) {
+  const tiles = [['album', 'photo', '照片'], ['camera', 'camera', '拍照'], ['video', 'video', '拍视频'], ['media', 'attachment', '附件']];
   return `<form id="task-action" class="chat-composer" data-task="${e(task.id)}">
     <input type="hidden" name="version" value="${task.version}">
-    ${fileInputs()}<div class="chat-draft-extras">
+    ${fileInputs()}<input hidden type="file" id="album" accept="image/*" multiple>
+    <div class="chat-draft-extras">
       <p id="voice-status" class="meta" role="status"></p>
       <div id="picked" class="file-list">${attachmentDraftMarkup(actionDraft)}</div>
       <p id="form-error" class="error" role="alert"></p>
       <div id="chat-mode" class="chat-mode" hidden><strong></strong><button class="plain" id="cancel-chat-kind" type="button">取消操作</button></div>
     </div>
     <div class="chat-input-row">
-      <button class="secondary more" id="toggle-picker" type="button" aria-label="添加附件" aria-expanded="false">＋</button>
-      <textarea name="note" aria-label="输入消息" rows="1" maxlength="2000" placeholder="输入消息">${e(actionDraft.note)}</textarea>
-      <button class="primary" id="send-chat" name="kind" value="message">发送</button>
-    </div><div id="picker-menu" class="chat-picker" hidden><div class="actions">${picker()}<button id="record" type="button" class="plain">录语音</button></div></div>
+      <button class="chat-tool" id="switch-chat-input" type="button" aria-label="切换到语音">${icon('voice')}</button>
+      <div class="chat-input-field">
+        <textarea name="note" aria-label="输入消息" rows="1" maxlength="2000" placeholder="输入消息">${e(actionDraft.note)}</textarea>
+        <button class="chat-tool" id="chat-dictate" type="button" aria-label="语音转文字">${icon('mic')}</button>
+        <button type="button" id="chat-hold" class="hold" hidden>按住说话</button>
+      </div>
+      <button class="primary" id="send-chat" name="kind" value="message" hidden>发送</button>
+      <button class="chat-tool" id="toggle-picker" type="button" aria-label="添加附件" aria-controls="picker-menu" aria-expanded="false">${icon('plus')}</button>
+    </div><div id="picker-menu" class="chat-picker" role="group" aria-label="添加附件" hidden>${tiles.map(([id, glyph, label]) =>
+      `<button class="chat-tile" type="button" data-picker="${id}"><span>${icon(glyph)}</span>${label}</button>`).join('')}</div>
   </form>`;
 }
 
@@ -553,16 +582,17 @@ function workspaceMarkup(path, content) {
 function showRoute() {
   const path = route();
   if (path !== routeKey) {
-    if (pressing) pressing.released = true;
-    if (recorder?.state === 'recording') recorder.stop();
     if (routeKey?.startsWith('/task/') && path !== routeKey) {
       actionDraft = draft();
       chatKind = 'message';
+      chatInput = 'text';
+      chatDictation = undefined;
     }
     if (isTrashRoute(routeKey) && !isTrashRoute(path)) trash = undefined;
     routeKey = path;
     root.scrollTop = 0;
   }
+  discardRecording();
   renderVersion++;
   document.querySelector('.photo-viewer')?.close();
   chatImages.disconnect();
@@ -612,9 +642,50 @@ function observeChatImages() {
 
 function sizeChatInput() {
   const field = root.querySelector('.chat-composer textarea');
-  if (!field) return;
+  if (!field || field.hidden) return;
   field.style.height = '';
   field.style.height = field.scrollHeight + 2 + 'px';
+}
+
+const chatHoldLabel = mode => mode === 'dictate' ? '按住转文字' : '按住说话';
+const hasChatDraft = () => Boolean(actionDraft.note?.trim() || actionDraft.files.length);
+const microphoneBusy = () => Boolean(recorder || pressing || openingMic || chatDictation);
+
+function updateChatInput() {
+  const form = root.querySelector('.chat-composer');
+  if (!form) return;
+  const typing = chatInput === 'text';
+  const toggle = form.querySelector('#switch-chat-input');
+  const label = typing ? '切换到语音' : '切换到键盘';
+  if (toggle.getAttribute('aria-label') !== label) {
+    toggle.setAttribute('aria-label', label);
+    toggle.innerHTML = icon(typing ? 'voice' : 'keyboard');
+  }
+  form.elements.note.hidden = !typing;
+  form.querySelector('#chat-dictate').hidden = !typing;
+  const hold = form.querySelector('#chat-hold');
+  hold.hidden = typing;
+  if (!microphoneBusy()) hold.textContent = chatHoldLabel(chatInput);
+  form.querySelector('#send-chat').hidden = !typing || (chatKind === 'message' && !hasChatDraft());
+  sizeChatInput();
+}
+
+function setChatInput(mode, focus = false) {
+  const form = root.querySelector('.chat-composer');
+  if (!form) return;
+  if (mode !== 'text') form.elements.note.blur();
+  chatInput = mode;
+  updateChatInput();
+  if (focus) form.elements.note.focus({ preventScroll: true });
+}
+
+function setPickerOpen(form, open) {
+  const menu = form.querySelector('#picker-menu');
+  if (!menu || menu.hidden === !open) return;
+  const follow = nearChatEnd(root.querySelector('.chat-thread'));
+  menu.hidden = !open;
+  form.querySelector('#toggle-picker').setAttribute('aria-expanded', open);
+  if (follow) scrollChat();
 }
 
 function setChatKind(kind) {
@@ -628,7 +699,7 @@ function setChatKind(kind) {
   send.value = kind;
   send.textContent = kind === 'message' ? '发送' : actions[kind];
   form.elements.note.placeholder = chatHints[kind] || '输入消息';
-  sizeChatInput();
+  updateChatInput();
 }
 
 function updateChatTask(task, people = []) {
@@ -655,6 +726,15 @@ function updateChatTask(task, people = []) {
   view.querySelector('.chat-events').insertAdjacentHTML('beforeend', task.events.slice(start).map(event => chatEvent(task, event)).join(''));
   view.dataset.events = task.events.length;
   view.dataset.version = task.version;
+  const waitingCaptions = view.querySelectorAll('[data-caption-file]:not([data-caption-ready])');
+  if (waitingCaptions.length) {
+    const transcripts = new Map([...task.attachments, ...task.events.flatMap(event => event.attachments)]
+      .filter(file => file.transcript).map(file => [file.id, file.transcript]));
+    for (const button of waitingCaptions) {
+      const text = transcripts.get(button.dataset.captionFile);
+      if (text) showVoiceCaption(button, text);
+    }
+  }
   view.querySelector('#chat-facts').innerHTML = chatFacts(task, false);
   if (view.dataset.status !== task.status || view.dataset.assignee !== task.assignee) {
     view.querySelector('#chat-tools').innerHTML = chatMenu(task, false);
@@ -753,6 +833,7 @@ async function fetchTrash() {
 function showFiles() {
   const picked = document.querySelector('#picked');
   if (picked) picked.innerHTML = attachmentDraftMarkup(currentDraft());
+  updateChatInput();
 }
 
 function addFile(file, voice = false) {
@@ -775,6 +856,12 @@ function voiceStatus(message) {
   if (status) status.textContent = message;
 }
 
+function speechToText(file) {
+  const data = new FormData();
+  data.append('audio', file, file.name);
+  return request('/asr', { method: 'POST', body: data });
+}
+
 async function transcribe(entry) {
   if (!entry?.voice || entry.transcribing) return;
   const value = currentDraft();
@@ -783,16 +870,14 @@ async function transcribe(entry) {
   entry.transcribing = true;
   voiceStatus('正在转写…');
   try {
-    const data = new FormData();
-    data.append('audio', entry.file, entry.file.name);
-    const result = await request('/asr', { method: 'POST', body: data });
+    const result = await speechToText(entry.file);
     if (session !== user || value !== currentDraft() || !value.files.includes(entry)) return;
     if (entry.transcript) { voiceStatus('这段录音已转写'); return; }
     entry.transcript = true;
     value[field] = [value[field], result.text].filter(Boolean).join('\n').slice(0, 2000);
     const description = root.querySelector('[name="' + field + '"]');
     if (description) description.value = value[field];
-    if (field === 'note') sizeChatInput();
+    if (field === 'note') updateChatInput();
     if (field === 'description' && !value.title) {
       value.title = result.title;
       root.querySelector('[name="title"]').value = result.title;
@@ -806,14 +891,55 @@ async function transcribe(entry) {
   } finally { entry.transcribing = false; }
 }
 
+async function dictateChat(file) {
+  const current = actionDraft;
+  const user = session;
+  const job = {};
+  chatDictation = job;
+  voiceStatus('正在转文字…');
+  try {
+    const result = await speechToText(file);
+    if (chatDictation !== job || user !== session || current !== actionDraft) return;
+    current.note = [current.note, result.text].filter(Boolean).join('\n').slice(0, 2000);
+    const field = root.querySelector('.chat-composer textarea');
+    if (field) field.value = current.note;
+    setChatInput('text');
+    voiceStatus('');
+  } catch (error) {
+    if (chatDictation !== job || user !== session || current !== actionDraft) return;
+    if (error.status === 401) return handleError(error);
+    const saved = current.files.length < 3 && addFile(file, true);
+    setChatInput('text');
+    voiceStatus(saved ? '转写失败，录音已添加到草稿' : '转写失败，请再试一次');
+  } finally {
+    if (chatDictation === job) {
+      chatDictation = undefined;
+      updateChatInput();
+    }
+  }
+}
+
+function chatVoiceAction(mode) {
+  if (mode === 'dictate') return '松开转文字';
+  return chatKind === 'message' && !hasChatDraft() ? '松开发送' : '松开添加';
+}
+
 async function startRecording(button, hold) {
+  if (openingMic || recorder || chatDictation || pendingForm) return;
   if (!navigator.mediaDevices?.getUserMedia || !globalThis.MediaRecorder) {
+    voiceStatus('');
     return flash('麦克风不可用，可以上传已有录音');
   }
   const version = renderVersion;
   const form = currentDraft();
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  if (version !== renderVersion || hold?.released) {
+  const mode = button.id === 'chat-hold' ? chatInput : '';
+  if (mode === 'voice' && form.files.length >= 3) return voiceStatus('最多添加 3 个附件');
+  let stream;
+  recordingCancelled = false;
+  openingMic = true;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  finally { openingMic = false; }
+  if (version !== renderVersion || hold?.released || recordingCancelled) {
     stream.getTracks().forEach(track => track.stop());
     return;
   }
@@ -822,32 +948,62 @@ async function startRecording(button, hold) {
     local = new MediaRecorder(stream);
     recorder = local;
     const chunks = [];
+    const started = performance.now();
+    let timeout;
+    let failed = false;
     local.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
-    const timeout = setTimeout(() => { if (local.state === 'recording') local.stop(); }, 90_000);
+    local.onerror = () => { failed = true; };
     local.onstop = () => {
       clearTimeout(timeout);
       stream.getTracks().forEach(track => track.stop());
       if (recorder === local) recorder = undefined;
-      button.textContent = button.id === 'hold' ? '按住说话' : '录语音';
       if (version !== renderVersion || form !== currentDraft()) return;
-      if (!chunks.length) return voiceStatus(hold?.cancelled ? '已取消录音' : '录音太短，请再试一次');
-      if (hold?.cancelled) return voiceStatus('已取消录音');
-      const type = (local.mimeType || chunks[0].type || 'audio/mp4').split(';')[0];
-      const ext = type.includes('webm') ? 'webm' : type.includes('ogg') ? 'ogg' : 'm4a';
-      const entry = addFile(new File(chunks, '语音留言.' + ext, { type }), true);
-      void transcribe(entry);
+      if (pressing === hold) pressing = undefined;
+      button.classList.remove('is-recording', 'is-cancelling');
+      button.textContent = mode ? chatHoldLabel(mode) : '按住说话';
+      if (hold?.cancelled || recordingCancelled) return voiceStatus('已取消录音');
+      if (failed) return voiceStatus('录音失败，请重试');
+      if (!chunks.length || (mode && hold && performance.now() - started < 260)) return voiceStatus('录音太短，请再试一次');
+      const type = (local.mimeType || chunks[0].type || 'audio/mp4').split(';')[0].replace(/^video\//, 'audio/');
+      const ext = { 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/aac': 'aac' }[type] || 'm4a';
+      const file = new File(chunks, '语音留言.' + ext, { type });
+      if (mode === 'dictate') return void dictateChat(file);
+      const sendVoice = mode === 'voice' && chatKind === 'message' && !hasChatDraft();
+      const entry = addFile(file, true);
+      if (!mode) return void transcribe(entry);
+      if (!entry) return voiceStatus('录音暂未添加');
+      voiceStatus('');
+      if (sendVoice) {
+        const composer = root.querySelector('.chat-composer');
+        composer.requestSubmit(composer.querySelector('#send-chat'));
+      } else setChatInput('text');
     };
     local.start();
-    button.textContent = hold ? '松开结束' : '结束录音';
-    voiceStatus(hold ? '正在录音，上滑松开可取消' : '正在录音…');
+    timeout = setTimeout(() => { if (local.state === 'recording') local.stop(); }, 90_000);
+    const feedback = mode ? chatVoiceAction(mode) : '松开结束';
+    button.classList.add('is-recording');
+    button.textContent = hold ? feedback : '结束录音';
+    voiceStatus(hold ? '正在录音 · 上滑取消' : '正在录音…');
   } catch (error) {
     stream.getTracks().forEach(track => track.stop());
+    if (recorder === local) recorder = undefined;
     throw error;
   }
 }
 
 function stopRecording() {
   if (recorder?.state === 'recording') recorder.stop();
+}
+
+function discardRecording() {
+  if (!recorder && !pressing && !openingMic) return;
+  recordingCancelled = true;
+  if (pressing) {
+    pressing.released = pressing.cancelled = true;
+    pressing = undefined;
+  }
+  stopRecording();
+  if (!recorder) voiceStatus('已取消录音');
 }
 
 function pushKey(value) {
@@ -907,7 +1063,7 @@ async function showFile(button, full = false) {
         item.addEventListener('load', () => { if (thread.isConnected && thread.scrollTop >= top - 24) scrollChat(); }, { once: true });
       }
     }
-    else { item.controls = true; item.playsInline = true; item.preload = 'metadata'; }
+    else { item.controls = true; item.playsInline = true; item.preload = 'metadata'; item.setAttribute('aria-label', name || '语音消息'); }
   }
   if (image && !full) {
     button.textContent = '查看原图';
@@ -928,7 +1084,35 @@ async function showFile(button, full = false) {
   } else if (image && full) {
     button.parentElement.querySelector('img')?.replaceWith(item);
     button.remove();
-  } else button.replaceWith(item);
+  } else {
+    button.replaceWith(item);
+    if (item.tagName === 'AUDIO') void item.play().catch(() => {});
+  }
+}
+
+function showVoiceCaption(button, text) {
+  const caption = button.closest('.file-item').querySelector('.voice-caption');
+  if (text) {
+    caption.textContent = text;
+    caption.hidden = false;
+    button.dataset.captionReady = '1';
+  } else caption.hidden = !caption.hidden;
+  button.textContent = caption.hidden ? '显示文字' : '收起文字';
+  button.setAttribute('aria-expanded', !caption.hidden);
+}
+
+async function toggleVoiceCaption(button) {
+  if (button.dataset.captionReady) return showVoiceCaption(button);
+  button.disabled = true;
+  button.textContent = '转写中…';
+  try {
+    const { task, captionFile } = button.dataset;
+    const { text } = await request('/tasks/' + task + '/files/' + captionFile + '/transcript', { method: 'POST' });
+    if (button.isConnected) showVoiceCaption(button, text);
+  } finally {
+    if (!button.dataset.captionReady) button.textContent = '转文字';
+    button.disabled = false;
+  }
 }
 
 async function handleError(error, form) {
@@ -950,7 +1134,7 @@ root.addEventListener('input', event => {
   if (field.form?.id === 'task-action' && field.name === 'note') {
     actionDraft.note = field.value;
     const follow = nearChatEnd(root.querySelector('.chat-thread'));
-    sizeChatInput();
+    updateChatInput();
     if (follow) scrollChat();
   }
 });
@@ -975,12 +1159,18 @@ root.addEventListener('change', event => {
 });
 root.addEventListener('focusin', event => {
   if (event.target.name === 'group') departmentSuggestions(event.target);
+  if (event.target.name === 'note' && event.target.form?.id === 'task-action') setPickerOpen(event.target.form, false);
 });
 root.addEventListener('focusout', event => {
   const field = event.target.closest('.department-field');
   if (field && !field.contains(event.relatedTarget)) field.querySelector('.department-suggestions').hidden = true;
 });
 root.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && (recorder || pressing || openingMic)) {
+    discardRecording();
+    event.preventDefault();
+    return;
+  }
   const field = event.target.closest('.department-field');
   if (field && event.key === 'Escape') {
     field.querySelector('[name="group"]').focus();
@@ -992,26 +1182,36 @@ root.addEventListener('pointerdown', event => {
     event.preventDefault();
     return;
   }
-  const button = event.target.closest('#hold');
-  if (!button || event.button !== 0 || pressing || recorder?.state === 'recording') return;
+  const button = event.target.closest('#hold, #chat-hold');
+  if (!button || button.disabled || event.button !== 0 || microphoneBusy() || pendingForm) return;
   event.preventDefault();
   button.setPointerCapture(event.pointerId);
-  const gesture = { y: event.clientY };
+  const gesture = { y: event.clientY, pointer: event.pointerId, button };
   pressing = gesture;
   voiceStatus('正在开启麦克风…');
-  void startRecording(button, gesture).catch(() => voiceStatus('请允许使用麦克风'));
+  void startRecording(button, gesture).catch(() => {
+    if (button.isConnected) voiceStatus('请允许使用麦克风');
+  });
+});
+root.addEventListener('pointermove', event => {
+  if (pressing?.pointer !== event.pointerId || pressing.button.id !== 'chat-hold' || recorder?.state !== 'recording') return;
+  const cancelled = pressing.y - event.clientY > 55;
+  if (pressing.cancelled === cancelled) return;
+  pressing.cancelled = cancelled;
+  pressing.button.classList.toggle('is-cancelling', cancelled);
+  pressing.button.textContent = cancelled ? '松开取消' : chatVoiceAction(chatInput);
 });
 function release(event, cancelled = false) {
-  if (!pressing || !event.target.closest('#hold')) return;
+  if (pressing?.pointer !== event.pointerId) return;
   pressing.released = true;
   pressing.cancelled = cancelled || pressing.y - event.clientY > 55;
-  if (!recorder) voiceStatus('按住说话');
   pressing = undefined;
+  if (!recorder && openingMic) voiceStatus('');
   stopRecording();
 }
 root.addEventListener('pointerup', event => release(event));
 root.addEventListener('pointercancel', event => release(event, true));
-root.addEventListener('contextmenu', event => { if (event.target.closest('#hold')) event.preventDefault(); });
+root.addEventListener('contextmenu', event => { if (event.target.closest('#hold, #chat-hold')) event.preventDefault(); });
 root.addEventListener('cancel', event => {
   if (event.target.id === 'assign-dialog' && pendingForm?.id === 'assign') event.preventDefault();
 }, true);
@@ -1049,19 +1249,20 @@ root.addEventListener('click', async event => {
   const { tab: selected, picker: target, remove, file, transcribe: voice } = button.dataset;
   try {
     if (button.dataset.chatKind) {
-      if (pendingForm) return;
+      if (pendingForm || microphoneBusy()) return;
       setChatKind(button.dataset.chatKind);
       if (menu) menu.open = false;
-      if (['submit', 'return', 'block', 'reply'].includes(chatKind)) root.querySelector('.chat-composer textarea')?.focus();
-      else root.querySelector('#send-chat')?.focus();
+      const needsNote = ['submit', 'return', 'block', 'reply'].includes(chatKind);
+      setChatInput('text', needsNote);
+      if (!needsNote) root.querySelector('#send-chat')?.focus();
     }
-    if (button.id === 'cancel-chat-kind' && !pendingForm) {
+    if (button.id === 'cancel-chat-kind' && !pendingForm && !microphoneBusy()) {
       setChatKind('message');
-      root.querySelector('.chat-composer textarea')?.focus();
+      setChatInput('text', true);
     }
     if (button.id === 'open-assign') {
       if (pendingForm) return;
-      if (recorder || pressing) return flash('请先结束录音');
+      if (microphoneBusy()) return flash('请等语音处理结束');
       const dialog = root.querySelector('#assign-dialog');
       dialog.querySelector('form').reset();
       dialog.querySelector('.error').textContent = '';
@@ -1079,21 +1280,35 @@ root.addEventListener('click', async event => {
         option.setAttribute('aria-pressed', option === button);
       }
     }
-    if (target) root.querySelector('#' + target)?.click();
+    if (target) {
+      root.querySelector('#' + target)?.click();
+      if (button.form?.id === 'task-action') setPickerOpen(button.form, false);
+    }
     if (remove !== undefined) { currentDraft().files.splice(Number(remove), 1); showFiles(); }
     if (voice !== undefined) await transcribe(currentDraft().files[Number(voice)]);
+    if (button.dataset.captionFile) await toggleVoiceCaption(button);
     if (file) await showFile(button, button.dataset.full === '1' || Boolean(button.closest('.chat-thread')));
     if (button.id === 'focus-text') root.querySelector('[name="description"]').focus();
     if (button.id === 'toggle-picker') {
-      const follow = nearChatEnd(root.querySelector('.chat-thread'));
-      const menu = root.querySelector('#picker-menu');
-      menu.hidden = !menu.hidden;
-      button.setAttribute('aria-expanded', !menu.hidden);
-      if (follow) scrollChat();
+      const form = button.form;
+      const open = form.querySelector('#picker-menu').hidden;
+      if (form.id === 'task-action') {
+        if (microphoneBusy()) return;
+        if (open) form.elements.note.blur();
+      }
+      setPickerOpen(form, open);
     }
-    if (button.id === 'record' || (button.id === 'hold' && event.detail === 0)) {
+    if (button.id === 'switch-chat-input' || button.id === 'chat-dictate') {
+      if (pendingForm || microphoneBusy()) return;
+      const mode = button.id === 'chat-dictate' ? 'dictate' : chatInput === 'text' ? 'voice' : 'text';
+      setPickerOpen(button.form, false);
+      voiceStatus('');
+      setChatInput(mode, mode === 'text');
+      if (button.id === 'chat-dictate') button.form.querySelector('#chat-hold').focus({ preventScroll: true });
+    }
+    if ((button.id === 'hold' || button.id === 'chat-hold') && event.detail === 0) {
       if (recorder?.state === 'recording') stopRecording();
-      else await startRecording(button);
+      else await startRecording(button).catch(() => { if (button.isConnected) voiceStatus('请允许使用麦克风'); });
     }
     if (button.id === 'enable-push') {
       button.disabled = true;
@@ -1120,7 +1335,7 @@ root.addEventListener('submit', async event => {
   if (form.id === 'task-action' && !values.has('kind')) values.set('kind', chatKind);
   const body = Object.fromEntries(values);
   const buttons = [...form.querySelectorAll('button')];
-  if (recorder || pressing) return flash('请先结束录音');
+  if (microphoneBusy()) return flash('请等语音处理结束');
   if (form.id === 'task-action' && ['message', 'submit', 'return', 'block', 'reply'].includes(body.kind) &&
       !body.note?.trim() && !actionDraft.files.length) {
     return handleError(new Error(chatHints[body.kind] || '请输入消息或添加附件'), form);
@@ -1211,9 +1426,7 @@ root.addEventListener('submit', async event => {
         form.querySelector('.error').textContent = '';
         showFiles();
         setChatKind('message');
-        const pickerMenu = form.querySelector('#picker-menu');
-        pickerMenu.hidden = true;
-        form.querySelector('#toggle-picker').setAttribute('aria-expanded', 'false');
+        setPickerOpen(form, false);
       }
       scrollChat();
     }
@@ -1269,11 +1482,15 @@ async function checkSession(refreshHome = false) {
     if (error.status === 401) await handleError(error);
   }
 }
-const resume = () => { syncTaskLive(); void checkSession(true); };
+const resume = () => {
+  if (document.hidden) discardRecording();
+  syncTaskLive();
+  void checkSession(true);
+};
 document.addEventListener('visibilitychange', resume);
 window.addEventListener('online', resume);
 window.addEventListener('offline', syncTaskLive);
-window.addEventListener('pagehide', () => { taskLive?.controller.abort(); taskLive = undefined; });
+window.addEventListener('pagehide', () => { discardRecording(); taskLive?.controller.abort(); taskLive = undefined; });
 window.addEventListener('pageshow', syncTaskLive);
 setInterval(() => { void checkSession(); }, 15_000);
 if (window.visualViewport) {
@@ -1292,7 +1509,7 @@ if (window.visualViewport) {
 
 function updateDraftSnapshot() {
   const drafts = [newDraft, actionDraft];
-  if (pendingForm || recorder || pressing || composingField?.isConnected ||
+  if (pendingForm || microphoneBusy() || composingField?.isConnected ||
       drafts.some(value => value.files.some(entry => entry.transcribing || entry.state === 'working'))) return;
   const [newTask, chat] = drafts.map(({ files, ...fields }) => ({ ...fields,
     files: files.map(({ file, voice, transcript }) => ({ file, voice, transcript })) }));

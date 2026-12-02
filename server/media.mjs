@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, unlink } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import multer from 'multer';
 import qiniu from 'qiniu';
 import { rateLimit } from 'express-rate-limit';
@@ -12,6 +13,7 @@ const audioFormats = {
   'audio/ogg': 'ogg', 'audio/aac': 'aac', 'audio/wav': 'wav', 'audio/x-wav': 'wav',
 };
 const removeLocal = file => unlink(file.path).catch(() => {});
+const failure = (status, message) => Object.assign(new Error(message), { status, public: true });
 
 function qiniuStorage(env) {
   const { TASKDESK_QINIU_ACCESS_KEY: access, TASKDESK_QINIU_SECRET_KEY: secret,
@@ -65,6 +67,12 @@ export function createMedia(env, directory) {
   }
   const remote = kind === 'qiniu-public' ? publicQiniuStorage(env) :
     kind === 'qiniu' ? qiniuStorage(env) : undefined;
+  async function downloadUrl(file, preview = false) {
+    const storedKind = file.storage === 'qiniu-public' ? 'qiniu-public' : 'qiniu';
+    if (!remote || kind !== storedKind) throw failure(503, '附件存储暂时不可用');
+    await remote.confirmPrivate?.();
+    return remote.url(file.key, preview);
+  }
   const upload = multer({
     defParamCharset: 'utf8',
     storage: multer.diskStorage({
@@ -106,14 +114,32 @@ export function createMedia(env, directory) {
     },
     async deliver(file, req, res) {
       if (file.key) {
-        // 七牛签名模式的记录省略 storage 字段，磁盘附件省略 key。
-        const storedKind = file.storage === 'qiniu-public' ? 'qiniu-public' : 'qiniu';
-        if (!remote || kind !== storedKind) return res.status(503).json({ error: '附件存储暂时不可用' });
-        await remote.confirmPrivate?.();
         const preview = req.query.preview === '1' && /^image\/(jpeg|png|webp)$/.test(file.type);
-        return res.json({ url: remote.url(file.key, preview), type: file.type });
+        return res.json({ url: await downloadUrl(file, preview), type: file.type });
       }
       res.set('Content-Type', file.type).sendFile(file.id, { root: directory, cacheControl: false });
+    },
+    async readAudio(file) {
+      if (!/^[a-f0-9-]{36}$/.test(file.id) || file.size > limit) throw failure(400, '录音附件不可用');
+      try {
+        if (!file.key) return await readFile(resolve(directory, file.id));
+        const response = await fetch(await downloadUrl(file), { redirect: 'error', signal: AbortSignal.timeout(12_000) });
+        if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) {
+          await response.body?.cancel();
+          throw failure(502, '暂时无法读取录音');
+        }
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of response.body) {
+          size += chunk.byteLength;
+          if (size > limit) throw failure(413, '录音超过 15 MB');
+          chunks.push(chunk);
+        }
+        return Buffer.concat(chunks, size);
+      } catch (error) {
+        if (error.public) throw error;
+        throw failure(502, '暂时无法读取录音');
+      }
     },
   };
 }
@@ -133,41 +159,51 @@ export function installTranscription(api, env, directory) {
     fileFilter: (req, file, done) => Object.hasOwn(audioFormats, file.mimetype)
       ? done(null, true) : done(new Error('不支持该图片、音频或视频格式')),
   }).single('audio');
-  api.post('/asr', rateLimit({
+  const guard = rateLimit({
     windowMs: 60_000, limit: 12, keyGenerator: req => req.person.id,
     message: { error: '录音转写太频繁，请稍后重试' },
-  }), (req, res, next) => enabled ? next() : res.status(503).json({ error: '语音转写暂未配置，录音仍可附在任务里' }),
-  receive, async (req, res) => {
-    const file = req.file;
-    if (!file) return res.status(400).json({ error: '请上传录音' });
+  });
+  async function recognize(type, loadAudio) {
+    if (!enabled) throw failure(503, '语音转写暂未配置，录音仍可附在任务里');
+    if (!Object.hasOwn(audioFormats, type)) throw failure(400, '这段录音的格式暂不可转写');
+    const audio = await loadAudio();
+    let payload;
     try {
-      const audio = await readFile(file.path);
       const response = await fetch(endpoint, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20_000),
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', 'X-DashScope-SSE': 'disable' },
         body: JSON.stringify({
           model: 'qwen-audio-3.1-asr-flash',
           input: { messages: [{ role: 'user', content: [{ type: 'input_audio',
-            input_audio: { data: 'data:' + file.mimetype + ';base64,' + audio.toString('base64') },
+            input_audio: { data: 'data:' + type + ';base64,' + audio.toString('base64') },
           }] }] },
-          parameters: { format: audioFormats[file.mimetype] },
+          parameters: { format: audioFormats[type] },
         }),
       });
       if (!response.ok) {
         console.warn('百炼转写响应失败', response.status);
-        return res.status(502).json({ error: '语音转写失败，录音已保留' });
+        throw failure(502, '语音转写失败，录音已保留');
       }
-      const payload = await response.json();
-      const output = payload.output?.text;
-      const text = typeof output === 'string' ? output.trim().slice(0, 2000) : '';
-      if (!text) return res.status(422).json({ error: '未识别到文字，录音已保留' });
-      res.json({ text, title: describeTitle(text) });
+      payload = await response.json();
     } catch (error) {
+      if (error.public) throw error;
       console.warn('百炼转写请求失败', error.name);
-      res.status(502).json({ error: '语音转写暂时不可用，录音已保留' });
+      throw failure(502, '语音转写暂时不可用，录音已保留');
+    }
+    const output = payload.output?.text;
+    const text = typeof output === 'string' ? output.trim().slice(0, 2000) : '';
+    if (!text) throw failure(422, '未识别到文字，录音已保留');
+    return { text, title: describeTitle(text) };
+  }
+  api.post('/asr', guard, (req, res, next) => enabled ? next() : res.status(503).json({ error: '语音转写暂未配置，录音仍可附在任务里' }),
+  receive, async (req, res) => {
+    const file = req.file;
+    if (!file) return res.status(400).json({ error: '请上传录音' });
+    try {
+      res.json(await recognize(file.mimetype, () => readFile(file.path)));
     } finally {
       await removeLocal(file);
     }
   });
-  return enabled;
+  return { enabled, guard, recognize };
 }

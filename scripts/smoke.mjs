@@ -33,10 +33,12 @@ await writeFile(join(directory, 'store.json'), JSON.stringify({
   accounts: { [demoAssignee.id]: { ...demoAssignee, deletedAt: archiveDate(0) } },
 }));
 let lastAsr;
+let asrCalls = 0;
 const asr = createServer(async (req, res) => {
   const parts = [];
   for await (const chunk of req) parts.push(chunk);
   lastAsr = { auth: req.headers.authorization, ...JSON.parse(Buffer.concat(parts)) };
+  asrCalls++;
   res.setHeader('Content-Type', 'application/json');
   res.end(JSON.stringify({ output: { text: '绿色羽绒服袖口收窄。改完请拍图。' } }));
 });
@@ -245,6 +247,7 @@ try {
   assert.deepEqual((await trash('admin')).tasks.map(item => item.id), recentTrash.slice(2).map(item => item.id));
   assert.equal((await request('/accounts', { person: 'admin' })).people.some(item => item.id === demoAssignee.id), false);
   await verifyTaskLive(restored);
+  await verifyVoiceTranscript(restored);
 
   const speech = new FormData();
   speech.set('audio', new Blob(['fixture M4A'], { type: 'audio/mp4' }), 'fixture.m4a');
@@ -290,7 +293,7 @@ try {
   await verifyCompression(picture);
   await verifyQiniu();
   await verifyQiniuPublic(picture);
-  console.log('通过：派单验收、即时对话、在线回执与离线通知、会话隔离、回收站和七牛附件。');
+  console.log('通过：派单验收、即时对话、在线回执与离线通知、会话隔离、语音转写复用、回收站和七牛附件。');
 } finally {
   if (child.exitCode === null) {
     child.kill();
@@ -337,6 +340,30 @@ async function verifyTaskLive(task) {
     controller.abort();
     await listening.catch(error => { if (error.name !== 'AbortError') throw error; });
   }
+}
+
+async function verifyVoiceTranscript(task) {
+  const path = '/tasks/' + task.id;
+  const payload = form({ kind: 'message', id: randomUUID() });
+  payload.set('files', new Blob(['mock voice'], { type: 'audio/mp4' }), '语音留言.m4a');
+  const { task: spoken } = await post(path + '/actions', 'lin', payload);
+  const file = spoken.events.at(-1).attachments[0];
+  const transcript = path + '/files/' + file.id + '/transcript';
+  const calls = asrCalls;
+  await post(transcript, 'zhou', undefined, 404);
+  await post(path + '/files/' + task.attachments[0].id + '/transcript', 'owner', undefined, 404);
+  assert.equal(asrCalls, calls);
+  const results = await Promise.all(['owner', 'lin'].map(person => post(transcript, person)));
+  assert.deepEqual(results, Array(2).fill({ text: '绿色羽绒服袖口收窄。改完请拍图。' }));
+  assert.equal(asrCalls, calls + 1);
+  const { task: saved } = await request(path, { person: 'lead' });
+  assert.equal(saved.version, spoken.version + 1);
+  assert.equal(saved.events.length, spoken.events.length);
+  assert.equal(saved.events.at(-1).attachments[0].transcript, results[0].text);
+  const persisted = JSON.parse(await readFile(join(directory, 'store.json'), 'utf8'));
+  assert.equal(persisted.tasks[task.id].events.at(-1).attachments[0].transcript, results[0].text);
+  assert.deepEqual(await post(transcript, 'owner'), results[0]);
+  assert.equal(asrCalls, calls + 1);
 }
 
 async function verifyPush(old, next, task) {
@@ -497,11 +524,18 @@ async function verifyQiniuPublic(picture) {
   };
   const originalFetch = globalThis.fetch;
   const policy = { scope: 'test-bucket', deadline: Math.ceil(Date.now() / 1000) + 300 };
+  const remoteVoice = Buffer.from('mock cloud voice');
+  const voiceId = randomUUID();
+  const voiceKey = 'taskdesk/attachments/' + voiceId + '.mp3';
   let uploads = 0;
   globalThis.fetch = async (url, options) => {
     if (String(url) === env.TASKDESK_QINIU_TOKEN_URL) {
       assert.equal(options.body.get('pwd'), 'test-only');
       return Response.json({ status: 'success', data: 'test:signature:' + Buffer.from(JSON.stringify(policy)).toString('base64url') });
+    }
+    if (String(url) === env.TASKDESK_QINIU_DOMAIN + '/' + voiceKey) {
+      assert.equal(options.redirect, 'error');
+      return new Response(remoteVoice);
     }
     assert.equal(String(url), env.TASKDESK_QINIU_UPLOAD_URL);
     uploads++;
@@ -522,6 +556,7 @@ async function verifyQiniuPublic(picture) {
     assert.equal(file.storage, 'qiniu-public');
     const result = await media.deliver(file, { query: {} }, { json: value => value });
     assert.equal(result.url, env.TASKDESK_QINIU_DOMAIN + '/' + file.key);
+    assert.deepEqual(await media.readAudio({ id: voiceId, type: 'audio/mpeg', size: remoteVoice.length, key: voiceKey, storage: 'qiniu-public' }), remoteVoice);
     const forced = createMedia(env, directory);
     policy.forceSaveKey = true;
     policy.saveKey = 'airpa/existing.png';

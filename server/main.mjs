@@ -54,12 +54,13 @@ api.post('/session', express.json({ limit: '33kb' }));
 api.use(express.json({ limit: '32kb' }));
 api.get('/health', async (req, res) => {
   await store.ping();
-  res.json({ service: 'taskdesk', status: 'ok', store: store.type, webPush: Boolean(push.publicKey), media: media.kind, asr });
+  res.json({ service: 'taskdesk', status: 'ok', store: store.type, webPush: Boolean(push.publicKey), media: media.kind, asr: asr.enabled });
 });
 const { activeSession } = installAccounts(api, store, env, mutate);
 const push = createPush(store, env, async id => badgeFor(await store.list(), id), activeSession);
 const live = createTaskLive(canRead, activeSession);
 const asr = installTranscription(api, env, filesDir);
+const transcriptJobs = new Map();
 
 api.get('/board', async (req, res) => {
   const person = publicPerson(req.person, true);
@@ -290,14 +291,58 @@ api.post('/tasks/:id/actions', media.upload, async (req, res, next) => {
   res.json({ task });
 });
 
+function taskFile(task, id) {
+  return [...task.attachments, ...task.events.flatMap(event => event.attachments)].find(item => item.id === id);
+}
+
 api.get('/tasks/:id/files/:fileId', async (req, res) => {
   const task = await store.get(req.params.id);
   if (!task || !canRead(task, req.person) || (task.deletedAt && req.person.role !== 'manager')) {
     return res.status(404).json({ error: '找不到附件' });
   }
-  const file = [...task.attachments, ...task.events.flatMap(event => event.attachments)].find(item => item.id === req.params.fileId);
+  const file = taskFile(task, req.params.fileId);
   if (!file) return res.status(404).json({ error: '找不到附件' });
   return media.deliver(file, req, res);
+});
+
+async function transcribeTaskFile(taskId, fileId) {
+  const task = await store.get(taskId);
+  if (!task || task.deletedAt) throw fail(404, '未找到任务');
+  const file = taskFile(task, fileId);
+  if (!file) throw fail(404, '找不到录音');
+  if (file.transcript) return file.transcript;
+  const { text } = await asr.recognize(file.type, () => media.readAudio(file));
+  return mutate(async () => {
+    const previous = await store.get(taskId);
+    if (!previous || previous.deletedAt) throw fail(404, '未找到任务');
+    const updated = structuredClone(previous);
+    const audio = taskFile(updated, fileId);
+    if (!audio) throw fail(404, '找不到录音');
+    if (audio.transcript) return audio.transcript;
+    audio.transcript = text;
+    updated.version++;
+    if (!await store.save(updated)) throw fail(409, '任务已更新，请再试一次');
+    live.publish(updated);
+    return text;
+  });
+}
+
+api.post('/tasks/:id/files/:fileId/transcript', asr.guard, async (req, res) => {
+  const task = await currentTask(req);
+  const file = taskFile(task, req.params.fileId);
+  if (!file?.type?.startsWith('audio/')) throw fail(404, '找不到录音');
+  if (file.transcript) return res.json({ text: file.transcript });
+
+  const key = task.id + '/' + file.id;
+  let job = transcriptJobs.get(key);
+  if (!job) {
+    job = transcribeTaskFile(task.id, file.id).finally(() => transcriptJobs.delete(key));
+    transcriptJobs.set(key, job);
+  }
+  const text = await job;
+  await requireSession(req);
+  await currentTask(req);
+  res.json({ text });
 });
 
 api.post('/push/subscribe', async (req, res) => {
