@@ -60,6 +60,7 @@ const { activeSession } = installAccounts(api, store, env, mutate);
 const push = createPush(store, env, async id => badgeFor(await store.list(), id), activeSession);
 const live = createTaskLive(canRead, activeSession);
 const asr = installTranscription(api, env, filesDir);
+// 合并同一附件的并发转写，成功结果保存在任务附件里。
 const transcriptJobs = new Map();
 
 api.get('/board', async (req, res) => {

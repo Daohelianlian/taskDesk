@@ -787,6 +787,7 @@ async function followTask(watch) {
         updateChatTask(data.task, data.people);
       }
       const view = root.querySelector('.conversation');
+      // 前台已展示该版本才回执，服务端据此决定是否跳过系统通知。
       if (isWatching() && view?.dataset.task === id && Number(view.dataset.version) >= frame.version) {
         void request(path + '/live/read', { ...options, method: 'POST', body: { stream: frame.stream, version: frame.version } }).catch(() => {});
       }

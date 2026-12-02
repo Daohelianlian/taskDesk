@@ -39,6 +39,7 @@ export async function restoreVersionDraft(binding) {
 }
 
 async function storeFiles({ files, ...fields }) {
+  // 用字节保存附件，兼容部分 WebKit 环境的 IndexedDB 文件写入限制。
   const attachments = await Promise.all(files.map(async ({ file, ...entry }) => ({ ...entry,
     name: file.name, type: file.type, lastModified: file.lastModified, bytes: await file.arrayBuffer(),
   })));
