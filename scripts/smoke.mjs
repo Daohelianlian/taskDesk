@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,8 +16,9 @@ import { optimizeImage } from '../web/lossless.js';
 
 const root = new URL('../', import.meta.url);
 const directory = await mkdtemp(join(tmpdir(), 'taskdesk-smoke-'));
-const phones = { owner: '13900001001', lead: '13900001002', lin: '13900001003', zhou: '13900001004' };
+const phones = { admin: 'admin', owner: '13900001001', lead: '13900001002', lin: '13900001003', zhou: '13900001004' };
 const password = 'test-new-secret';
+const adminInitial = 'boot2026';
 const device = randomUUID();
 let lastAsr;
 const asr = createServer(async (req, res) => {
@@ -33,8 +34,9 @@ const vapid = webpush.generateVAPIDKeys();
 const child = spawn(process.execPath, ['server/main.mjs'], { cwd: root, env: {
   ...process.env, TASKDESK_PORT: '0', TASKDESK_STORE: 'file', TASKDESK_DATA_DIR: directory,
   TASKDESK_ENABLE_DEMO: '0', TASKDESK_ATTACHMENT_STORE: 'local',
-  TASKDESK_INITIAL_OWNER_PHONE: phones.owner, TASKDESK_INITIAL_OWNER_PASSWORD: '',
-  TASKDESK_INITIAL_LEAD_PHONE: phones.lead, TASKDESK_INITIAL_LEAD_PASSWORD: '',
+  TASKDESK_INITIAL_ADMIN_PASSWORD: adminInitial,
+  TASKDESK_INITIAL_OWNER_PHONE: '', TASKDESK_INITIAL_OWNER_PASSWORD: '',
+  TASKDESK_INITIAL_LEAD_PHONE: '', TASKDESK_INITIAL_LEAD_PASSWORD: '',
   TASKDESK_DASHSCOPE_ENDPOINT: `http://127.0.0.1:${asr.address().port}/asr`,
   TASKDESK_DASHSCOPE_API_KEY: 'mock-only', TASKDESK_VAPID_PUBLIC: vapid.publicKey, TASKDESK_VAPID_PRIVATE: vapid.privateKey,
 } });
@@ -60,12 +62,12 @@ async function login(person, secret = password, currentDevice = randomUUID(), us
   sessions.set(person, value);
   return value;
 }
-async function firstLogin(person) {
-  const start = await login(person, phones[person]);
+async function firstLogin(person, initial = phones[person]) {
+  const start = await login(person, initial);
   assert.equal(start.person.mustChange, true);
   assert.deepEqual((await request('/board', { person })).tasks, []);
   await post('/session/password', person, { current: phones[person], password: phones[person] }, 400);
-  const ready = await post('/session/password', person, { current: phones[person], password });
+  const ready = await post('/session/password', person, { current: initial, password });
   await request('/board', { token: start.token, status: 401 });
   sessions.set(person, ready);
   assert.equal(ready.person.mustChange, false);
@@ -92,8 +94,15 @@ try {
   });
   assert.equal((await request('/health')).asr, true);
   await request('/board', { status: 401 });
+  assert.equal(await firstLogin('admin', adminInitial), 'admin');
+  assert.equal(sessions.get('admin').person.superAdmin, true);
+  assert.deepEqual((await request('/accounts', { person: 'admin' })).roles.map(role => role.id), ['owner', 'lead']);
+  await post('/accounts', 'admin', { role: 'owner', name: '老板娘', phone: phones.owner }, 201);
+  await post('/accounts', 'admin', { role: 'lead', name: '设计负责人', phone: phones.lead }, 201);
+  assert.equal((await request('/accounts', { person: 'admin' })).roles.length, 0);
   await firstLogin('owner');
   await firstLogin('lead');
+  await post('/accounts', 'owner', { role: 'lead', name: '另一个负责人', phone: '13900001005' }, 403);
   assert.deepEqual((await request('/accounts', { person: 'owner' })).groups, []);
   await post('/accounts', 'owner', { name: '小林', group: '设计 Lab', phone: phones.lin }, 201);
   const reused = await post('/accounts', 'lead', { name: '小周', group: '　设计 ＬＡＢ　', phone: phones.zhou }, 201);
@@ -195,7 +204,8 @@ try {
   await verifyWorker(old, next, task.id);
   await verifyCompression(picture);
   await verifyQiniu();
-  console.log('通过：部门自定义和去重、忘记密码重置、手机与 PC 共存、同端挤下线、派单验收和通知隔离。');
+  await verifyQiniuPublic(picture);
+  console.log('通过：部门自定义和去重、忘记密码重置、手机与 PC 共存、同端挤下线、派单验收、通知隔离和七牛附件。');
 } finally {
   if (child.exitCode === null) {
     child.kill();
@@ -341,5 +351,49 @@ async function verifyQiniu() {
   } finally {
     qiniu.form_up.FormUploader.prototype.putFile = put;
     qiniu.rs.BucketManager.prototype.getBucketInfo = bucketInfo;
+  }
+}
+
+async function verifyQiniuPublic(picture) {
+  const env = {
+    TASKDESK_ATTACHMENT_STORE: 'qiniu-public', TASKDESK_QINIU_BUCKET: 'test-bucket',
+    TASKDESK_QINIU_DOMAIN: 'https://assets.example.invalid',
+    TASKDESK_QINIU_TOKEN_URL: 'https://token.example.invalid/',
+    TASKDESK_QINIU_TOKEN_PASSWORD: 'test-only', TASKDESK_QINIU_UPLOAD_URL: 'https://upload.example.invalid/',
+  };
+  const originalFetch = globalThis.fetch;
+  const policy = { scope: 'test-bucket', deadline: Math.ceil(Date.now() / 1000) + 300 };
+  let uploads = 0;
+  globalThis.fetch = async (url, options) => {
+    if (String(url) === env.TASKDESK_QINIU_TOKEN_URL) {
+      assert.equal(options.body.get('pwd'), 'test-only');
+      return Response.json({ status: 'success', data: 'test:signature:' + Buffer.from(JSON.stringify(policy)).toString('base64url') });
+    }
+    assert.equal(String(url), env.TASKDESK_QINIU_UPLOAD_URL);
+    uploads++;
+    const key = options.body.get('key');
+    assert.match(key, /^taskdesk\/attachments\/[a-f0-9-]{36}\.png$/);
+    assert.equal(options.body.get('file').type, 'image/png');
+    return Response.json({ key });
+  };
+  async function request() {
+    const filename = randomUUID();
+    const path = join(directory, filename);
+    await writeFile(path, picture);
+    return { files: [{ filename, path, mimetype: 'image/png', originalname: '样衣.png', size: picture.length }] };
+  }
+  try {
+    const media = createMedia(env, directory);
+    const [file] = await media.commit(await request());
+    assert.equal(file.storage, 'qiniu-public');
+    const result = await media.deliver(file, { query: {} }, { json: value => value });
+    assert.equal(result.url, env.TASKDESK_QINIU_DOMAIN + '/' + file.key);
+    const forced = createMedia(env, directory);
+    policy.forceSaveKey = true;
+    policy.saveKey = 'airpa/existing.png';
+    await assert.rejects(forced.commit(await request()), { status: 502 });
+    assert.equal(uploads, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 }

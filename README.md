@@ -9,11 +9,12 @@ TaskDesk 是服装设计部的工作台，支持手机网页、添加到主屏�
 - COS 存储桶 `web-j-1306092557`，地域 `ap-shanghai`，对象前缀 `taskdesk/`
 - 服务目录 `/data/app/taskdesk`，PM2 进程 `taskdesk-api`，监听 `127.0.0.1:3412`
 - Nginx 将 `/taskdesk/` 转发到 TaskDesk。独立配置片段位于 `/etc/nginx/snippets/taskdesk.conf`。
-- MySQL 固定使用 `taskdesk` 库。旧附件位于 `/data/app/taskdesk/data/attachments`。配置私有七牛空间后，新附件写入 `taskdesk/attachments/` 对象键前缀。
+- MySQL 固定使用 `taskdesk` 库。旧磁盘附件位于 `/data/app/taskdesk/data/attachments`。启用七牛后，新附件写入 `taskdesk/attachments/` 对象键前缀。
 - 开机由 `taskdesk-pm2.service` 启动 TaskDesk。发布脚本只重启 `taskdesk-api`。
 
 ## 人员资料与登录
 
+- 超级管理员的登录名为 `admin`，首次登录后须修改临时密码。在「人员管理 → 新增人员」可以开通老板娘、设计负责人和员工。用手机号开通的账号以手机号作为临时密码。
 - 在「人员管理」开通或编辑员工时，直接填写部门名称。输入时可点选相似的已有名称。系统复用仅有全半角、空白或英文字母大小写差异的部门名称。团队任务及派单选人按已保存的部门显示。
 - 老板娘和设计负责人都可以在员工资料中选择「重置密码」。重置后手机和 PC 的旧登录都会失效。员工用手机号作临时密码登录，设置新密码后继续使用。
 - 同一账号最多同时登录一台手机和一个 PC 浏览器。手机网页和主屏幕 PWA 算手机端。同类设备再次登录立即使旧会话失效，旧设备在下次请求、回到前台或定时检测时回到登录页。一个浏览器中切换账号也会解除旧账号在该浏览器上的推送绑定。
@@ -31,7 +32,9 @@ TaskDesk 是服装设计部的工作台，支持手机网页、添加到主屏�
 
 ## 本地开发
 
-使用 Node.js 22.13 或更高版本。复制 `.env.example` 为 `.env`，填入 `TASKDESK_INITIAL_OWNER_PHONE` 和 `TASKDESK_INITIAL_LEAD_PHONE`，即可开通管理账号。默认用手机号首次登录并设置新密码。初始化值只用于开通尚未配置的账号。
+使用 Node.js 22.13 或更高版本。本机服务和发布脚本读取项目根目录的 `.env`。文件由 Git 忽略，在其他电脑初始化时可用 `.env.example` 作模板。
+
+在 `.env` 中设置 `TASKDESK_INITIAL_ADMIN_PASSWORD`，启动服务时建立 `admin` 账号。初始化值只用于首次开通。使用首次设置的新密码登录后，可在人员管理开通两位管理者。
 
 ```powershell
 npm ci
@@ -42,34 +45,42 @@ npm start
 
 ## 配置业务附件和语音转写
 
-- 七牛设置 `TASKDESK_ATTACHMENT_STORE=qiniu`，并填写私有空间桶名、HTTPS 下载域名及服务端访问凭证。服务端对每个对象签发限定对象键的上传凭证，校验工单权限后生成五分钟有效的读取地址。旧磁盘附件仍走原来的鉴权接口。
-- 百炼设置 `TASKDESK_DASHSCOPE_ENDPOINT` 和 `TASKDESK_DASHSCOPE_API_KEY`。地址使用该工作空间的非实时多模态生成接口，例如北京工作空间地址为 `https://<工作空间ID>.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation`。使用同地域的 API Key 和 `qwen-audio-3.1-asr-flash`。配置缺失或服务不可用时，仍可保留原录音并手动填写。
+- 七牛设置 `TASKDESK_ATTACHMENT_STORE=qiniu-public`，用 AIRPA 现有接口取得上传令牌。TaskDesk 后端将附件写入 `upload-tools` 桶的 `taskdesk/attachments/`，每个对象使用随机文件名。工单接口仍校验查看权限，取得的 `https://upload.escnsoft.com` 附件链接可直接访问。旧磁盘附件继续从工单接口读取。
+- 本机 `.env` 已填 `TASKDESK_QINIU_BUCKET`、`TASKDESK_QINIU_DOMAIN`、`TASKDESK_QINIU_TOKEN_URL`、`TASKDESK_QINIU_TOKEN_PASSWORD` 和 `TASKDESK_QINIU_UPLOAD_URL`。配置字段见 `.env.example`。
+- 现有上传令牌允许 MP3 音频和 MP4 视频。其他受支持的音视频在上传前由 FFmpeg 转换，兼容的图片、MP3 和 MP4 直接上传。本机 `TASKDESK_FFMPEG_PATH` 指向已校验的 AIRPA 工具文件。上线时在服务器配置本机可执行的 FFmpeg，或使用服务器 PATH 上的 `ffmpeg`。
+- 百炼设置 `TASKDESK_DASHSCOPE_ENDPOINT` 和 `TASKDESK_DASHSCOPE_API_KEY`。本机已通过北京公共非实时接口实际转写，可按账号使用同地域的工作空间专属地址。模型为 `qwen-audio-3.1-asr-flash`。配置缺失或服务不可用时，仍可保留原录音并手动填写。
+
+2026-12-02 从本地 TaskDesk 工单上传了合成 PNG、M4A 和 MOV。三个样例均进入 TaskDesk 前缀，PNG 字节与原件一致，音视频分别转成 MP3 和 MP4，无签名 HTTPS 链接均返回 HTTP 200。手机尺寸页面能打开图片缩略图、原图、音频和视频。样例对象键记在本机 `.taskdesk/qiniu-validation-GL7VgL/uploaded.json`。
 
 ## 发布前端
 
-发布脚本会核对目标前缀归属，把 `web/` 下的静态文件上传到 `taskdesk/`，并最后上传首页。脚本使用 COS 登录身份和密钥两个环境变量。
+发布脚本读取本机 `.env` 中的 `TASKDESK_COS_SECRET_ID` 和 `TASKDESK_COS_SECRET_KEY`，核对目标前缀归属，把 `web/` 下的静态文件上传到 `taskdesk/`，并最后上传首页。
 
 ```powershell
-$env:TASKDESK_COS_SECRET_ID = Read-Host 'COS SecretId' -MaskInput
-$env:TASKDESK_COS_SECRET_KEY = Read-Host 'COS SecretKey' -MaskInput
-try {
-  npm run deploy:web
-} finally {
-  Remove-Item Env:TASKDESK_COS_SECRET_ID, Env:TASKDESK_COS_SECRET_KEY -ErrorAction SilentlyContinue
-}
+npm run deploy:web -- --check
+npm run deploy:web
 ```
 
 只检查存储前缀时使用 `npm run deploy:web -- --check`。发布后核对工作台首页、`manifest.webmanifest` 和 `sw.js`。Service Worker 作用域为 `/taskdesk/`。
 
 ## 发布后端
 
-保留 SSH 主机校验。用服务器交接中已有的部署私钥，或传入你自己的授权私钥文件。
+脚本从本机 `.env` 的 `TASKDESK_DEPLOY_SSH_KEY` 获取 SSH 私钥路径，保留 SSH 主机校验。也可以传入 `-SshKey` 指定文件。
 
 ```powershell
-./scripts/deploy-api.ps1 -SshKey 'C:/Users/Admin/Desktop/Projects/AIRPA/docs/service/deploy_tmp'
+# 先在本机确认 SSH 连通及服务器端配置状态
+./scripts/deploy-api.ps1 -Check
 ```
 
-脚本上传独立版本，检查 MySQL 和本地 HTTP，再检查 HTTPS API 和 AIRPA 的健康入口。部署服务复用 `/data/app/taskdesk/.env`。正式开通前确认两位管理者的手机号、业务附件和语音转写配置，以及前端 COS 发布权限，再连续发布 API 和前端。启用设备限制后，旧版会话需要重新登录，已有人员、部门和任务继续可用。上线后按上面的 iPhone 流程核对真实推送。
+检查命令只显示配置是否存在，已有超级管理员账号以实际登录为准。新版首次开通时，在 TaskDesk 的远端 `/data/app/taskdesk/.env` 填写 `TASKDESK_INITIAL_ADMIN_PASSWORD`。开通后即可从远端配置移除该初始值。七牛和百炼分别按前面的说明启用。
+
+确认前后端配置后，再执行后端和前端的发布命令。Git 推送只更新代码仓库。本机 `.env` 用于本地调试和发布连接，线上服务使用远端自己的 `.env`。
+
+```powershell
+./scripts/deploy-api.ps1
+```
+
+脚本上传独立版本，检查 MySQL 和本地 HTTP，再检查 HTTPS API 和 AIRPA 的健康入口。部署服务复用 `/data/app/taskdesk/.env`。首次上线前确认超级管理员初始值、七牛令牌与 FFmpeg、语音转写配置，以及前端 COS 发布权限，再连续发布 API 和前端。启用设备限制后，旧版会话需要重新登录，已有人员、部门和任务继续可用。上线后按上面的 iPhone 流程核对真实推送。
 
 ## 首次发布验证
 

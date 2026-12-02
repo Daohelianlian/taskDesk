@@ -155,12 +155,12 @@ function entryMarkup() {
     ${brand}
     <section class="panel"><h1>任务工作台</h1>
       <form id="login">
-        <label class="field">手机号<input name="phone" type="tel" inputmode="tel" autocomplete="username" maxlength="20" required></label>
+        <label class="field">账号<input name="phone" autocomplete="username" maxlength="20" placeholder="手机号或管理员账号" required></label>
         <label class="field">密码<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
         <p id="form-error" class="error" role="alert"></p>
         <button class="primary">登录</button>
       </form>
-      <p class="meta">首次登录请用手机号作为密码</p>
+      <p class="meta">手机号账号首次登录用手机号作为密码</p>
     </section>
   </main>`;
 }
@@ -339,10 +339,10 @@ function detailMarkup(task) {
 function memberFields(person = {}) {
   return `<label class="field">姓名<input name="name" value="${e(person.name)}" maxlength="30" required></label>
     <label class="field">手机号<input name="phone" value="${e(person.phone)}" type="tel" inputmode="tel" maxlength="20" required></label>
-    <div class="department-field">
+    ${person.role === 'manager' ? '' : `<div class="department-field">
       <label class="field">部门<input name="group" value="${e(person.group)}" maxlength="40" autocomplete="off" required placeholder="输入部门名称"></label>
       <div class="department-suggestions" role="group" aria-label="已有部门" hidden></div>
-    </div>`;
+    </div>`}`;
 }
 
 function departmentSuggestions(field) {
@@ -356,16 +356,20 @@ function departmentSuggestions(field) {
   panel.hidden = !options.length;
 }
 function membersMarkup() {
-  const { people: list, groups } = members;
-  return `<main>${back}<h1>人员管理</h1>
-    <details class="panel" ${list.length ? '' : 'open'}><summary>新增员工</summary><form id="member-new">
-      ${memberFields()}<p class="meta">首次登录用手机号作为密码</p><p class="error" role="alert"></p><button class="primary">开通账号</button></form></details>
-    ${groups.map(group => `<section class="team"><h2>${e(group)}</h2>${list.filter(person => person.group === group).map(person =>
-      `<details class="panel"><summary>${e(person.name)} <span class="meta">${e(person.phone || '未开通')} · ${person.active ? '在岗' : '已停用'}</span></summary>
+  const { people: list, groups, roles = [] } = members;
+  const managers = list.filter(person => person.role === 'manager');
+  const editor = person => `<details class="panel"><summary>${e(person.name)} <span class="meta">${e(person.phone || '未开通')} · ${person.active ? '在岗' : '已停用'}</span></summary>
       <form data-member="${e(person.id)}">${memberFields(person)}<p class="error" role="alert"></p><div class="actions">
         <button class="primary" name="kind" value="edit">保存</button><button class="secondary" name="kind" value="reset" formnovalidate>重置密码</button>
-        <button class="${person.active ? 'danger' : 'secondary'}" name="kind" value="${person.active ? 'disable' : 'enable'}" formnovalidate>${person.active ? '停用' : '启用'}</button>
-      </div></form></details>`).join('') || '<p class="meta">暂无成员</p>'}</section>`).join('')}</main>`;
+        ${person.role === 'employee' ? `<button class="${person.active ? 'danger' : 'secondary'}" name="kind" value="${person.active ? 'disable' : 'enable'}" formnovalidate>${person.active ? '停用' : '启用'}</button>` : ''}
+      </div></form></details>`;
+  return `<main>${back}<h1>人员管理</h1>
+    <details class="panel" ${list.length ? '' : 'open'}><summary>${board.person.superAdmin ? '新增人员' : '新增员工'}</summary><form id="member-new">
+      ${roles.length ? `<label class="field">角色<select name="role"><option value="employee">员工</option>${roles.map(role =>
+        `<option value="${e(role.id)}">${e(role.name)}</option>`).join('')}</select></label>` : ''}
+      ${memberFields()}<p class="meta">首次登录用手机号作为密码</p><p class="error" role="alert"></p><button class="primary">开通账号</button></form></details>
+    ${managers.length ? `<section class="team"><h2>管理者</h2>${managers.map(editor).join('')}</section>` : ''}
+    ${groups.map(group => `<section class="team"><h2>${e(group)}</h2>${list.filter(person => person.group === group).map(editor).join('')}</section>`).join('')}</main>`;
 }
 
 function settingsMarkup() {
@@ -600,6 +604,10 @@ root.addEventListener('change', event => {
   } else if (field.id === 'team-group') {
     teamGroup = field.value;
     showRoute();
+  } else if (field.name === 'role' && field.form?.id === 'member-new') {
+    const department = field.form.querySelector('.department-field');
+    const input = department.querySelector('input');
+    department.hidden = input.disabled = field.value !== 'employee';
   } else if (field.name === 'assignee' && field.form?.id === 'new-task') {
     newDraft.assignee = field.value;
     root.querySelector('#workload').innerHTML = workloadMarkup(field.value);
@@ -706,7 +714,7 @@ root.addEventListener('submit', async event => {
   const buttons = [...form.querySelectorAll('button')];
   if (recorder || pressing) return flash('请先结束录音');
   if (form.dataset.member && ['reset', 'disable'].includes(body.kind) &&
-      !confirm(body.kind === 'reset' ? '将密码重置为员工手机号？' : '停用这位员工的账号？')) return;
+      !confirm(body.kind === 'reset' ? '将密码重置为此人的手机号？' : '停用这位员工的账号？')) return;
   pendingForm = form;
   buttons.forEach(button => { button.disabled = true; });
   const snapshot = session;

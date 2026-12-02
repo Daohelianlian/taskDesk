@@ -3,6 +3,7 @@ import { readFile, unlink } from 'node:fs/promises';
 import multer from 'multer';
 import qiniu from 'qiniu';
 import { rateLimit } from 'express-rate-limit';
+import { publicQiniuStorage } from './qiniu-public.mjs';
 
 const limit = 15 * 1024 * 1024;
 const accepted = /^(image\/(jpeg|png|webp|heic|heif|gif)|audio\/(webm|mp4|mpeg|ogg|aac|wav|x-wav|x-m4a|3gpp)|video\/(mp4|quicktime|webm|3gpp))$/;
@@ -59,8 +60,11 @@ function qiniuStorage(env) {
 
 export function createMedia(env, directory) {
   const kind = env.TASKDESK_ATTACHMENT_STORE || 'local';
-  if (!['local', 'qiniu'].includes(kind)) throw new Error('TASKDESK_ATTACHMENT_STORE 必须为 local 或 qiniu');
-  const remote = kind === 'qiniu' ? qiniuStorage(env) : undefined;
+  if (!['local', 'qiniu', 'qiniu-public'].includes(kind)) {
+    throw new Error('TASKDESK_ATTACHMENT_STORE 必须为 local、qiniu 或 qiniu-public');
+  }
+  const remote = kind === 'qiniu-public' ? publicQiniuStorage(env) :
+    kind === 'qiniu' ? qiniuStorage(env) : undefined;
   const upload = multer({
     defParamCharset: 'utf8',
     storage: multer.diskStorage({
@@ -77,28 +81,34 @@ export function createMedia(env, directory) {
     async commit(req) {
       const files = req.files || [];
       if (remote && files.length) {
-        await remote.confirmPrivate();
+        await remote.confirmPrivate?.();
         const results = await Promise.allSettled(files.map(async file => {
           file.remoteKey = await remote.put(file);
           await removeLocal(file);
         }));
-        if (results.some(result => result.status === 'rejected')) throw Object.assign(new Error('附件上传失败，请重试'), { status: 502 });
+        const failed = results.find(result => result.status === 'rejected');
+        if (failed) {
+          if (failed.reason?.public) throw failed.reason;
+          throw Object.assign(new Error('附件上传失败，请重试'), { status: 502 });
+        }
       }
       return files.map(file => ({
         id: file.filename, name: file.originalname.trim().slice(0, 120), type: file.mimetype, size: file.size,
         ...(file.remoteKey ? { key: file.remoteKey } : {}),
+        ...(file.remoteKey && kind === 'qiniu-public' ? { storage: kind } : {}),
       }));
     },
     async discard(req) {
       await Promise.allSettled((req.files || []).map(async file => {
         await removeLocal(file);
-        if (file.remoteKey && remote) await remote.remove(file.remoteKey);
+        if (file.remoteKey) await remote?.remove?.(file.remoteKey);
       }));
     },
     async deliver(file, req, res) {
       if (file.key) {
-        if (!remote) return res.status(503).json({ error: '附件存储暂时不可用' });
-        await remote.confirmPrivate();
+        const storedKind = file.storage === 'qiniu-public' ? 'qiniu-public' : 'qiniu';
+        if (!remote || kind !== storedKind) return res.status(503).json({ error: '附件存储暂时不可用' });
+        await remote.confirmPrivate?.();
         const preview = req.query.preview === '1' && /^image\/(jpeg|png|webp)$/.test(file.type);
         return res.json({ url: remote.url(file.key, preview), type: file.type });
       }

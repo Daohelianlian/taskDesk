@@ -13,6 +13,7 @@ const fallbackSalt = randomBytes(16).toString('hex');
 const departmentName = value => typeof value === 'string' ? value.normalize('NFKC').trim().replace(/\s+/gu, ' ') : '';
 export const departmentKey = value => departmentName(value).toLowerCase().replace(/\s+/gu, '');
 const validDepartment = value => value.length > 0 && value.length <= 40 && !/[\p{Cc}\p{Cf}]/u.test(value);
+const managerSlots = people.filter(person => person.role === 'manager');
 
 export function departments(people) {
   const entries = new Map();
@@ -43,10 +44,21 @@ async function passwordMatches(password, stored) {
 
 export function publicPerson(person, privateFields = false) {
   const { id, name, role, group, active } = person;
-  return { id, name, role, group, active, ...(privateFields ? { phone: person.phone, mustChange: Boolean(person.mustChange) } : {}) };
+  return { id, name, role, group, active, ...(privateFields ? {
+    phone: person.phone, mustChange: Boolean(person.mustChange), superAdmin: Boolean(person.superAdmin),
+  } : {}) };
 }
 
 export async function initializeAccounts(store, env) {
+  const adminPassword = env.TASKDESK_INITIAL_ADMIN_PASSWORD;
+  if (adminPassword && !(await store.account('admin'))?.passwordHash) {
+    if (adminPassword.length < 8 || adminPassword.length > 128) throw new Error('管理员初始密码长度须为 8 至 128 个字符');
+    const account = {
+      id: 'admin', name: '超级管理员', role: 'manager', superAdmin: true, group: '',
+      phone: '', active: true, revision: 1, mustChange: true, passwordHash: await passwordHash(adminPassword),
+    };
+    await store.insertAccount(account);
+  }
   const existingEmployees = new Set((await store.list()).flatMap(task => [task.assignee, ...task.events.map(event => event.by)]));
   for (const person of people) {
     const key = 'TASKDESK_INITIAL_' + person.id.toUpperCase();
@@ -106,19 +118,21 @@ export function installAccounts(api, store, env, mutate) {
   }), async (req, res) => {
     const device = req.body?.device;
     if (typeof device !== 'string' || !idPattern.test(device)) return res.status(400).json({ error: '请刷新页面后登录' });
-    const phone = phoneNumber(req.body?.phone);
+    const loginName = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+    const phone = phoneNumber(loginName);
     const demo = env.TASKDESK_ENABLE_DEMO === '1' && Boolean(env.TASKDESK_DEMO_CODE) &&
       req.body?.code === env.TASKDESK_DEMO_CODE && people.some(person => person.id === req.body?.person);
-    const account = demo ? await store.account(req.body.person) : await store.accountByPhone(phone || 'invalid');
+    const id = demo ? req.body.person : loginName.toLowerCase() === 'admin' ? 'admin' : undefined;
+    const account = id ? await store.account(id) : await store.accountByPhone(phone || 'invalid');
     if (!demo && (!await passwordMatches(req.body?.password, account?.passwordHash) || !account.active)) {
-      return res.status(401).json({ error: '手机号或密码有误' });
+      return res.status(401).json({ error: '账号或密码有误' });
     }
     await mutate(async () => {
       const current = await store.account(account.id);
       if (!current || current.revision !== account.revision || (!current.active && !demo)) {
         return res.status(401).json({ error: '请使用最新手机号和密码登录' });
       }
-      const login = newSession(current, device, clientType(req), demo);
+      const login = newSession(current, device.toLowerCase(), clientType(req), demo);
       await store.login(login.session);
       res.json(login.response);
     });
@@ -167,9 +181,13 @@ export function installAccounts(api, store, env, mutate) {
     : res.status(403).json({ error: '当前账号没有人员管理权限' });
 
   api.get('/accounts', manager, async (req, res) => {
-    const people = (await store.accounts()).filter(person => person.role === 'employee');
+    const accounts = await store.accounts();
+    const people = accounts.filter(person => person.role === 'employee' ||
+      (req.person.superAdmin && person.role === 'manager' && !person.superAdmin && person.phone));
     const names = departments(people);
-    res.json({ groups: [...names.values()], people: people.map(person => ({
+    const roles = req.person.superAdmin ? managerSlots.filter(slot => !accounts.some(person => person.id === slot.id && person.phone))
+      .map(({ id, name }) => ({ id, name })) : [];
+    res.json({ roles, groups: [...names.values()], people: people.map(person => ({
       ...publicPerson(person, true), group: names.get(departmentKey(person.group)) || person.group,
     })) });
   });
@@ -178,17 +196,25 @@ export function installAccounts(api, store, env, mutate) {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const phone = phoneNumber(req.body?.phone);
     const group = departmentName(req.body?.group);
-    if (!name || name.length > 30 || !validPhone(phone) || !validDepartment(group)) {
-      return res.status(400).json({ error: '请填写姓名、有效手机号和部门名称（最多 40 个字符）' });
+    const role = req.body?.role ?? 'employee';
+    const slot = managerSlots.find(person => person.id === role);
+    if (role !== 'employee' && (!slot || !req.person.superAdmin)) {
+      return res.status(403).json({ error: '只有超级管理员可以开通管理者账号' });
+    }
+    if (!name || name.length > 30 || !validPhone(phone) || (!slot && !validDepartment(group))) {
+      return res.status(400).json({ error: slot ? '请填写姓名和有效手机号' : '请填写姓名、有效手机号和部门名称（最多 40 个字符）' });
     }
     const hashed = await passwordHash(phone);
     await mutate(async () => {
       if (!await activeSession(req.session.token)) return res.status(401).json({ error: '请重新登录工作台' });
       if (await store.accountByPhone(phone)) return res.status(409).json({ error: '这个手机号已有账号' });
-      const existing = departments(await store.accounts());
-      const account = { id: randomUUID(), name, phone, group: existing.get(departmentKey(group)) || group,
-        role: 'employee', active: true, revision: 1, passwordHash: hashed, mustChange: true };
-      await store.insertAccount(account);
+      const previous = slot && await store.account(slot.id);
+      if (previous?.phone) return res.status(409).json({ error: '这个管理者账号已开通' });
+      const known = slot ? new Map() : departments(await store.accounts());
+      const account = { id: slot?.id || randomUUID(), name, phone, group: slot ? '' : known.get(departmentKey(group)) || group,
+        role: slot?.role || 'employee', active: true, revision: (previous?.revision || 0) + 1, passwordHash: hashed, mustChange: true };
+      if (previous) await store.updateAccount(account);
+      else await store.insertAccount(account);
       res.status(201).json({ person: publicPerson(account, true) });
     });
   });
@@ -198,13 +224,16 @@ export function installAccounts(api, store, env, mutate) {
     await mutate(async () => {
       if (!await activeSession(req.session.token)) return res.status(401).json({ error: '请重新登录工作台' });
       const account = await store.account(req.params.id);
-      if (account?.role !== 'employee') return res.status(404).json({ error: '找不到该员工' });
+      if (!account || account.superAdmin || (account.role === 'manager' && !req.person.superAdmin)) {
+        return res.status(404).json({ error: '找不到该人员' });
+      }
+      const employee = account.role === 'employee';
       if (kind === 'edit') {
         const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
         const phone = phoneNumber(req.body.phone);
         const group = departmentName(req.body.group);
-        if (!name || name.length > 30 || !validPhone(phone) || !validDepartment(group)) {
-          return res.status(400).json({ error: '请填写姓名、有效手机号和部门名称（最多 40 个字符）' });
+        if (!name || name.length > 30 || !validPhone(phone) || (employee && !validDepartment(group))) {
+          return res.status(400).json({ error: employee ? '请填写姓名、有效手机号和部门名称（最多 40 个字符）' : '请填写姓名和有效手机号' });
         }
         const existing = await store.accountByPhone(phone);
         if (existing && existing.id !== account.id) return res.status(409).json({ error: '这个手机号已有账号' });
@@ -213,11 +242,11 @@ export function installAccounts(api, store, env, mutate) {
           account.revision++;
         }
         const known = departments(await store.accounts());
-        Object.assign(account, { name, phone, group: known.get(departmentKey(group)) || group });
+        Object.assign(account, { name, phone, group: employee ? known.get(departmentKey(group)) || group : '' });
       } else if (kind === 'reset') {
         if (!account.phone) return res.status(400).json({ error: '请先填写员工手机号' });
         Object.assign(account, { passwordHash: await passwordHash(account.phone), revision: account.revision + 1, mustChange: true });
-      } else if (kind === 'disable' || kind === 'enable') {
+      } else if (employee && (kind === 'disable' || kind === 'enable')) {
         if (kind === 'disable' && (await store.list()).some(task => task.assignee === account.id && task.status !== 'done')) {
           return res.status(409).json({ error: '请先转派这个员工的未完成任务' });
         }

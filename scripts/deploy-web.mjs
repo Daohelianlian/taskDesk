@@ -1,6 +1,8 @@
 import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { extname, join, relative, resolve } from 'node:path';
+import { loadEnvFile } from 'node:process';
+import { fileURLToPath } from 'node:url';
 import COS from 'cos-nodejs-sdk-v5';
 
 const Bucket = 'web-j-1306092557';
@@ -12,6 +14,11 @@ const directory = resolve('web');
 
 async function credentials() {
   if (!process.argv.includes('--stdin')) {
+    try {
+      loadEnvFile(fileURLToPath(new URL('../.env', import.meta.url)));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
     return { id: process.env.TASKDESK_COS_SECRET_ID, key: process.env.TASKDESK_COS_SECRET_KEY };
   }
   process.stdout.write('等待通过标准输入提交 COS 凭证（输入已隐藏）\n');
