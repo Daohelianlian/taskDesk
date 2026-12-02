@@ -42,6 +42,7 @@ const dateText = date => date ? `${Number(date.slice(5, 7))}月${Number(date.sli
 const meta = (...parts) => parts.filter(Boolean).map(e).join(' · ');
 const calendar = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' });
 const deletedTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+const eventTime = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const icons = {
   board: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/>',
   people: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/>',
@@ -372,28 +373,38 @@ function taskActions(task) {
     </form></section>`;
 }
 
+function taskTimeline(task) {
+  const steps = [...task.events].reverse().map(event => `<li>
+    <div class="timeline-heading"><h3>${actions[event.kind] || '更新任务'}</h3>
+      <span class="meta">${e(personName(event.by))} · <time datetime="${e(event.at)}">${eventTime.format(new Date(event.at))}</time></span></div>
+    ${event.text ? `<p class="description">${e(event.text)}</p>` : ''}${fileMarkup(task, event.attachments)}</li>`);
+  return `<section class="panel task-history" aria-labelledby="task-history-heading"><h2 id="task-history-heading">任务记录</h2>
+    ${steps.length ? `<ol class="task-timeline" role="list" reversed>${steps.join('')}</ol>` : '<p class="meta">暂无任务记录</p>'}
+  </section>`;
+}
+
 function detailMarkup(task, inTrash = false) {
   const backLink = inTrash ? backToTrash : back;
   if (!task) return `<main class="page">${backLink}<h1>找不到这项任务</h1></main>`;
-  const latest = task.events.findLast(event => ['submit', 'return', 'approve', 'block', 'reply'].includes(event.kind));
-  const history = event => `<li><strong>${actions[event.kind] || '更新任务'}</strong>
-    <small class="meta">${meta(personName(event.by), new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(event.at)))}</small>
-    ${event.text ? `<p class="description">${e(event.text)}</p>` : ''}${fileMarkup(task, event.attachments)}</li>`;
-  const assign = !inTrash && manager() && task.status !== 'done' ? `<details class="panel"><summary>转派任务</summary>
-    <form id="assign" data-task="${e(task.id)}"><input type="hidden" name="version" value="${task.version}">
-    <label class="field">新执行人<select name="assignee" required><option value="">选择在岗员工</option>${employeeOptions('', task.assignee)}</select></label>
-    <p class="error" role="alert"></p><button class="secondary">确认转派</button></form></details>` : '';
+  const facts = [['派单人', personName(task.creator)], ['执行人', personName(task.assignee)]];
+  if (task.reviewer !== task.creator) facts.push(['验收人', personName(task.reviewer)]);
+  if (task.due) facts.push(['截止日期', task.due]);
+  const assign = !inTrash && manager() && task.status !== 'done' ? `<section class="panel task-assign" aria-labelledby="task-assign-heading">
+    <h2 id="task-assign-heading">转派任务</h2>
+    <form id="assign" data-task="${e(task.id)}">
+      <input type="hidden" name="version" value="${task.version}">
+      <label class="field">新执行人<select name="assignee" required><option value="">选择在岗员工</option>${employeeOptions('', task.assignee)}</select></label>
+      <button class="secondary">确认转派</button><p class="error" role="alert"></p>
+    </form></section>` : '';
   const visibility = manager() ? `<form id="task-visibility" data-task="${e(task.id)}"><div class="actions">
     <button class="${inTrash ? 'secondary' : 'danger'}" name="kind" value="${inTrash ? 'restore' : 'delete'}">${inTrash ? '恢复任务' : '删除任务'}</button>
     </div><p class="error" role="alert"></p></form>` : '';
   return `<main class="page">${backLink}<section class="panel task-head"><div class="heading"><h1>${e(task.title)}</h1>${badge(task.status)}</div>
-    <p class="meta">${meta(personName(task.creator) + '派单', personName(task.assignee) + '执行', dateText(task.due))}</p>
-    ${task.reviewer !== task.creator ? `<p class="meta">${e(personName(task.reviewer))}确认</p>` : ''}
+    <dl class="task-facts">${facts.map(([label, value]) => `<div><dt class="meta">${label}</dt><dd>${e(value)}</dd></div>`).join('')}</dl>
     ${inTrash ? `<p class="meta">${meta(task.deletedBy ? personName(task.deletedBy) + '删除' : '已删除', deletedTime.format(new Date(task.deletedAt)))}</p>` : ''}
-    <p class="description">${e(task.description)}</p>${fileMarkup(task, task.attachments)}${visibility}
-  </section>${latest ? `<section class="panel"><h2>最新进展</h2><ol class="events">${history(latest)}</ol></section>` : ''}
-  ${inTrash ? '' : taskActions(task)}${assign}
-  <details class="panel"><summary>任务记录</summary><ol class="events">${[...task.events].reverse().map(history).join('')}</ol></details>
+    ${task.description ? `<p class="description">${e(task.description)}</p>` : ''}${fileMarkup(task, task.attachments)}${visibility}
+  </section>
+  ${inTrash ? '' : taskActions(task)}${assign}${taskTimeline(task)}
   </main>`;
 }
 
