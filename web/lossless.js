@@ -19,7 +19,7 @@ function imageDataChunk(data) {
   return chunk;
 }
 
-// Recompress the original PNG scanlines without touching dimensions, pixels or metadata.
+// 重压缩 PNG 原始扫描线，保留尺寸、像素和元数据。结果更小时才替换。
 export async function optimizeImage(file) {
   if (file.type !== 'image/png' || file.size < 45 || !globalThis.CompressionStream || !globalThis.DecompressionStream) return file;
   try {

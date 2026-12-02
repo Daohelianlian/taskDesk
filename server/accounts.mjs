@@ -50,6 +50,7 @@ export function publicPerson(person, privateFields = false) {
 }
 
 export async function initializeAccounts(store, env) {
+  // 初始密码只用于开通账号。后续启动沿用数据库中的密码。
   const adminPassword = env.TASKDESK_INITIAL_ADMIN_PASSWORD;
   if (adminPassword && !(await store.account('admin'))?.passwordHash) {
     if (adminPassword.length < 8 || adminPassword.length > 128) throw new Error('管理员初始密码长度须为 8 至 128 个字符');
@@ -59,6 +60,7 @@ export async function initializeAccounts(store, env) {
     };
     await store.insertAccount(account);
   }
+  // 保留历史任务引用的人员标识，使旧任务与事件仍能显示姓名。
   const existingEmployees = new Set((await store.list()).flatMap(task => [task.assignee, ...task.events.map(event => event.by)]));
   for (const person of people) {
     const key = 'TASKDESK_INITIAL_' + person.id.toUpperCase();
@@ -99,6 +101,7 @@ export function installAccounts(api, store, env, mutate) {
   async function resolveSession(session) {
     if (!session || session.expires <= Date.now()) return;
     const person = await store.account(session.person);
+    // 改密、重置和停用会更新账号版本，使两端的旧会话失效。
     if (person?.active && person.revision === session.revision) return { session, person };
     if (env.TASKDESK_ENABLE_DEMO === '1' && session.demo && person?.revision === session.revision) return { session, person };
   }

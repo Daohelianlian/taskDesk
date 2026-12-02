@@ -7,6 +7,7 @@ const bindingAddress = new URL('./_device', scope).href;
 const api = scope.origin === 'https://web-j.escnsoft.com' ? 'https://api-erpapp.escnsoft.com/taskdesk' : '/taskdesk-api';
 let pending = Promise.resolve();
 
+// 将换绑、通知和角标操作串行化，避免账号切换与迟到消息交错。
 function queue(operation) {
   const next = pending.then(operation);
   pending = next.catch(() => {});
@@ -32,6 +33,7 @@ async function bind(value) {
 }
 
 async function stillActive(current) {
+  // 本机绑定匹配后，再向服务端确认该设备会话仍有效。
   const response = await fetch(api + '/push/active/' + encodeURIComponent(current.id), {
     cache: 'no-store', signal: AbortSignal.timeout(4000),
   }).catch(() => null);

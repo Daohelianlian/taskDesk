@@ -44,6 +44,7 @@ async function normalize(file, ffmpeg) {
       const encode = () => convert([...tracks, '-c:v', 'libx264', '-threads', '2', '-preset', 'fast', '-crf', '20',
         '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k']);
       if (inputFormat === 'mov') {
+        // MOV 优先复用音视频轨道，只有封装失败时才重新编码。
         try { await convert([...tracks, '-c', 'copy']); }
         catch (error) { if (error.code === 'ENOENT') throw error; await encode(); }
       } else {
@@ -84,6 +85,7 @@ export function publicQiniuStorage(env) {
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const { status, data } = await response.json();
       if (status !== 'success' || typeof data !== 'string') throw new Error('令牌缺失');
+      // 共享令牌以桶为范围，对象前缀由下方上传逻辑固定。
       const policy = JSON.parse(Buffer.from(data.split(':').at(-1), 'base64url').toString('utf8'));
       if (policy.scope !== bucket || policy.forceSaveKey || policy.saveKey) throw new Error('上传策略与 TaskDesk 目录不匹配');
       const expires = Math.min(Date.now() + 60_000, Number(policy.deadline) * 1000 - 30_000);

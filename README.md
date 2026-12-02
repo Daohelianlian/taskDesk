@@ -6,18 +6,26 @@ TaskDesk 是服装设计部的工作台，支持手机网页、添加到主屏�
 
 - 工作台 [TaskDesk](https://web-j.escnsoft.com/taskdesk/#/)
 - API 健康检查 [TaskDesk API](https://api-erpapp.escnsoft.com/taskdesk/health)
+- 2026-12-02 已上线版本 `3966d59`，对应 GitHub `main` 中的功能提交。
 - COS 存储桶 `web-j-1306092557`，地域 `ap-shanghai`，对象前缀 `taskdesk/`
 - 服务目录 `/data/app/taskdesk`，PM2 进程 `taskdesk-api`，监听 `127.0.0.1:3412`
 - Nginx 将 `/taskdesk/` 转发到 TaskDesk。独立配置片段位于 `/etc/nginx/snippets/taskdesk.conf`。
-- MySQL 固定使用 `taskdesk` 库。旧磁盘附件位于 `/data/app/taskdesk/data/attachments`。启用七牛后，新附件写入 `taskdesk/attachments/` 对象键前缀。
+- MySQL 固定使用 `taskdesk` 库。旧磁盘附件位于 `/data/app/taskdesk/data/attachments`。线上新附件写入七牛 `upload-tools` 桶的 `taskdesk/attachments/` 前缀。
 - 开机由 `taskdesk-pm2.service` 启动 TaskDesk。发布脚本只重启 `taskdesk-api`。
 
 ## 人员资料与登录
 
-- 超级管理员的登录名为 `admin`，首次登录后须修改临时密码。在「人员管理 → 新增人员」可以开通老板娘、设计负责人和员工。用手机号开通的账号以手机号作为临时密码。
+- 线上已开通超级管理员 `admin`。首次登录后须修改临时密码，新密码至少 10 个字符。在「人员管理 → 新增人员」可以开通老板娘、设计负责人和员工。用手机号开通的账号以手机号作为临时密码。
 - 在「人员管理」开通或编辑员工时，直接填写部门名称。输入时可点选相似的已有名称。系统复用仅有全半角、空白或英文字母大小写差异的部门名称。团队任务及派单选人按已保存的部门显示。
 - 老板娘和设计负责人都可以在员工资料中选择「重置密码」。重置后手机和 PC 的旧登录都会失效。员工用手机号作临时密码登录，设置新密码后继续使用。
 - 同一账号最多同时登录一台手机和一个 PC 浏览器。手机网页和主屏幕 PWA 算手机端。同类设备再次登录立即使旧会话失效，旧设备在下次请求、回到前台或定时检测时回到登录页。一个浏览器中切换账号也会解除旧账号在该浏览器上的推送绑定。
+
+## 派单、交稿与验收
+
+- 管理者从首页底部点「新建任务」，按部门选员工，查看对方手上的未完成任务。支持打字或按住说话，任务标题会自动生成，也可修改。截止日期可选。
+- 员工只看自己的任务，可以开始处理、反馈阻塞和提交成果。管理者能看团队进度。新任务由派单人确认成果，退回时须填写说明或附上修改意见，员工在原任务里重新提交。
+- 管理者可以转派未完成任务。转派后回到待处理状态，新执行人能看到此前的任务记录。
+- 新派单、退回、确认完成和阻塞补充通知执行人，转派通知新执行人。员工交稿通知当前确认人，反馈阻塞通知发起人。通知只发给对应账号的有效订阅。
 
 ## iPhone 试用
 
@@ -29,6 +37,17 @@ TaskDesk 是服装设计部的工作台，支持手机网页、添加到主屏�
 6. 用同一账号同时登录一台手机和一个 PC 浏览器。换第二台手机登录，检查第一台手机退出并停止通知，PC 仍可用。再用第二个 PC 浏览器登录，检查第一个 PC 退出，第二台手机仍可用。
 
 员工角标统计待处理和待修改。管理者角标统计待自己确认。附件每次最多 3 个，每个不超过 15 MB。
+
+## 后续功能验收清单
+
+| 核对项 | 期望结果 |
+| --- | --- |
+| 人员开通和找回密码 | `admin` 可开通两位管理者，管理者可开通员工。首登改密后进入工作台，重置密码会使该员工原有两端会话失效。 |
+| 部门和工作量 | 手填新部门后可在人员资料中搜索复用，两位管理者选择同一员工时都能看到该员工的任务。 |
+| 派单和验收 | 两位管理者各派一单给同一员工。员工分别交稿，各工单只能由对应确认人通过或退回。 |
+| 附件和转写 | 附图可预览，录音能转写并保留原录音附件，视频可打开播放。转写失败时可手动填写说明。 |
+| 一对一通知 | 用正式员工账号验证锁屏派单、打开任务、角标变化、交稿通知和退回通知，再核对同一台设备换账号后的通知隔离。 |
+| 手机和 PC 会话 | 同账号可同时使用一台手机和一个 PC 浏览器。换第二台同类设备登录时，旧会话失效，另一端仍可用。 |
 
 ## 本地开发
 
@@ -45,12 +64,10 @@ npm start
 
 ## 配置业务附件和语音转写
 
-- 七牛设置 `TASKDESK_ATTACHMENT_STORE=qiniu-public`，用 AIRPA 现有接口取得上传令牌。TaskDesk 后端将附件写入 `upload-tools` 桶的 `taskdesk/attachments/`，每个对象使用随机文件名。工单接口仍校验查看权限，取得的 `https://upload.escnsoft.com` 附件链接可直接访问。旧磁盘附件继续从工单接口读取。
-- 本机 `.env` 已填 `TASKDESK_QINIU_BUCKET`、`TASKDESK_QINIU_DOMAIN`、`TASKDESK_QINIU_TOKEN_URL`、`TASKDESK_QINIU_TOKEN_PASSWORD` 和 `TASKDESK_QINIU_UPLOAD_URL`。配置字段见 `.env.example`。
-- 现有上传令牌允许 MP3 音频和 MP4 视频。其他受支持的音视频在上传前由 FFmpeg 转换，兼容的图片、MP3 和 MP4 直接上传。本机 `TASKDESK_FFMPEG_PATH` 指向已校验的 AIRPA 工具文件。上线时在服务器配置本机可执行的 FFmpeg，或使用服务器 PATH 上的 `ffmpeg`。
-- 百炼设置 `TASKDESK_DASHSCOPE_ENDPOINT` 和 `TASKDESK_DASHSCOPE_API_KEY`。本机已通过北京公共非实时接口实际转写，可按账号使用同地域的工作空间专属地址。模型为 `qwen-audio-3.1-asr-flash`。配置缺失或服务不可用时，仍可保留原录音并手动填写。
-
-2026-12-02 从本地 TaskDesk 工单上传了合成 PNG、M4A 和 MOV。三个样例均进入 TaskDesk 前缀，PNG 字节与原件一致，音视频分别转成 MP3 和 MP4，无签名 HTTPS 链接均返回 HTTP 200。手机尺寸页面能打开图片缩略图、原图、音频和视频。样例对象键记在本机 `.taskdesk/qiniu-validation-GL7VgL/uploaded.json`。
+- 线上使用 `TASKDESK_ATTACHMENT_STORE=qiniu-public`，复用 AIRPA 的七牛上传令牌。TaskDesk 写入 `upload-tools` 桶的 `taskdesk/attachments/`，对象名随机生成。工单接口校验权限后发出预览地址，拿到 `https://upload.escnsoft.com` 直链的人可以访问该对象。旧磁盘附件继续走工单接口。
+- 七牛配置项包括 `TASKDESK_QINIU_BUCKET`、`TASKDESK_QINIU_DOMAIN`、`TASKDESK_QINIU_TOKEN_URL`、`TASKDESK_QINIU_TOKEN_PASSWORD` 和 `TASKDESK_QINIU_UPLOAD_URL`，见 `.env.example`。
+- 浏览器对 PNG 尝试无损重压缩，结果更小时才替换。JPEG 和 HEIC 保留原文件。七牛令牌模式存储 MP3 和 MP4，其他受支持的音视频由 FFmpeg 转换。生产使用 `/data/app/taskdesk/tools/ffmpeg`，本机可通过 `TASKDESK_FFMPEG_PATH` 指定自己的可执行文件。
+- 百炼通过 `TASKDESK_DASHSCOPE_ENDPOINT` 和 `TASKDESK_DASHSCOPE_API_KEY` 配置，使用 `qwen-audio-3.1-asr-flash`。录制单段语音最长 90 秒。转写服务不可用时，仍可附上录音并手动填写。
 
 ## 发布前端
 
@@ -72,7 +89,7 @@ npm run deploy:web
 ./scripts/deploy-api.ps1 -Check
 ```
 
-检查命令只显示配置是否存在，已有超级管理员账号以实际登录为准。新版首次开通时，在 TaskDesk 的远端 `/data/app/taskdesk/.env` 填写 `TASKDESK_INITIAL_ADMIN_PASSWORD`。开通后即可从远端配置移除该初始值。七牛和百炼分别按前面的说明启用。
+检查命令只显示配置状态。线上 `admin` 已开通，初始化项已从生产配置移除。全新环境才需要在远端 `/data/app/taskdesk/.env` 配置 `TASKDESK_INITIAL_ADMIN_PASSWORD`。账号开通后可移除该值。
 
 确认前后端配置后，再执行后端和前端的发布命令。Git 推送只更新代码仓库。本机 `.env` 用于本地调试和发布连接，线上服务使用远端自己的 `.env`。
 
@@ -82,10 +99,8 @@ npm run deploy:web
 
 脚本上传独立版本，检查 MySQL 和本地 HTTP，再检查 HTTPS API 和 AIRPA 的健康入口。部署服务复用 `/data/app/taskdesk/.env`。首次上线前确认超级管理员初始值、七牛令牌与 FFmpeg、语音转写配置，以及前端 COS 发布权限，再连续发布 API 和前端。启用设备限制后，旧版会话需要重新登录，已有人员、部门和任务继续可用。上线后按上面的 iPhone 流程核对真实推送。
 
-## 首次发布验证
+## 发布验证记录
 
-2026-12-02 已通过 COS 静态资源、HTTPS API、跨域、MySQL 任务流程和 AIRPA 健康检查。线上工作台已通过 WebKit 的 iPhone 尺寸模拟，Service Worker 已激活。另用浏览器走查了录音、图片和短视频上传，并用模拟推送验证 Service Worker 显示通知。
-
-2026-12-02 用户在 iPhone 真机上确认，新任务通知可以送达锁屏，主屏幕 TaskDesk 图标上的数字角标会随新任务逐条累加。
-
-Chromium 测试可以注册订阅，现有服务器连接 Google FCM 超时。
+- 正式版 `3966d59` 已核对线上静态文件校验值、手机和 PC 登录入口、API 与 MySQL 健康状态。AIRPA 健康检查为 HTTP 200。
+- 本地已用合成 PNG、M4A 和 MOV 完成工单上传和预览。线上主机已验证 M4A 转 MP3、MOV 转 MP4 和读取七牛上传令牌，三类样例直链均为 HTTP 200。线上主机也已用合成语音完成一次实际百炼转写。
+- 先前演示版已在 iPhone 真机验证锁屏派单和角标。正式版已做本地模拟推送与浏览器会话验证，真机仍需按上方清单用正式账号复验。先前 Chromium 环境可注册订阅，服务端连接 Google FCM 曾超时。

@@ -92,6 +92,7 @@ async function mysqlStore(env) {
       await pool.execute('UPDATE accounts SET phone = ?, data = ? WHERE id = ?', [account.phone || null, JSON.stringify(account), account.id]);
     },
     async login(session) {
+      // 同浏览器换号和同账号同端换设备都要替换会话，并在同一事务里清理旧订阅。
       await transaction(async connection => {
         const identity = [session.device, session.person, session.client];
         const match = 'device = ? OR (person = ? AND client_type = ?)';

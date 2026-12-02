@@ -30,6 +30,7 @@ export function createPush(store, env, getBadge, activeSession) {
       const badge = await getBadge(person);
       const stamped = Date.now();
       const results = await Promise.all(subscriptions.map(async ({ hash, binding, token, subscription }) => {
+        // 订阅读取后可能已换绑，发出消息前重新核对账号和会话。
         const current = await activeSession(token);
         if (!current || current.person.id !== person || current.session.id !== binding ||
             (await store.subscription(hash))?.binding !== binding) return null;

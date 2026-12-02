@@ -106,6 +106,7 @@ export function createMedia(env, directory) {
     },
     async deliver(file, req, res) {
       if (file.key) {
+        // 七牛签名模式的记录省略 storage 字段，磁盘附件省略 key。
         const storedKind = file.storage === 'qiniu-public' ? 'qiniu-public' : 'qiniu';
         if (!remote || kind !== storedKind) return res.status(503).json({ error: '附件存储暂时不可用' });
         await remote.confirmPrivate?.();

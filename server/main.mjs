@@ -133,6 +133,7 @@ api.post('/tasks', (req, res, next) => {
   res.status(201).json({ task });
 });
 
+// 每种动作声明允许的操作人和需要通知的收件人。
 const transitions = {
   start: { from: ['todo', 'returned', 'blocked'], to: 'doing', actor: 'assignee' },
   block: { from: ['todo', 'doing', 'returned'], to: 'blocked', actor: 'assignee', note: true, notice: ['creator', '有任务需要你跟进'] },
