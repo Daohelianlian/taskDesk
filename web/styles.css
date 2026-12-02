@@ -226,8 +226,11 @@ details.panel[open] { padding-bottom: 16px; }
 .chat-entry { min-width: 0; max-width: min(76%, 520px); }
 .chat-entry > .meta { margin: 0 1px 2px; font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }
 .chat-own .chat-entry > .meta { text-align: right; }
-.chat-message .avatar { width: 28px; height: 28px; margin-top: 17px; border-radius: 6px; font-size: .75rem; }
-.chat-own .avatar { color: var(--surface); background: var(--wine); }
+.chat-message .avatar {
+  width: 28px; height: 28px; margin-top: 17px; border-radius: 6px; font-size: .75rem;
+  color: var(--surface); background: #466b73;
+}
+.chat-own .avatar { background: var(--wine); }
 .chat-bubble { padding: 6px 9px; background: var(--surface); border-radius: 7px; font-size: 15px; line-height: 1.45; }
 .chat-own .chat-bubble { background: #eee3e6; }
 .chat-action { display: block; color: var(--wine); font-size: .75rem; }
