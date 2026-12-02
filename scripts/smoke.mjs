@@ -334,7 +334,7 @@ async function verifyTaskLive(task) {
     const another = nextFrame();
     const { task: unseen } = await send('客户端未确认显示这条消息');
     await post(path + '/live/read', 'owner', await another, 204);
-    await verifyTaskNotice(task.id, unseen.version, 'lin', `新消息 · ${task.title}`, '客户端未确认显示这条消息');
+    await verifyTaskNotice(task.id, unseen.version, 'lin', task.title, '[老板娘]客户端未确认显示这条消息');
     assert.equal(notices.some(notice => notice.eventId === `${task.id}-${updated.version}`), false);
   } finally {
     controller.abort();
@@ -344,9 +344,11 @@ async function verifyTaskLive(task) {
 
 async function verifyVoiceTranscript(task) {
   const path = '/tasks/' + task.id;
+  await post('/push/subscribe', 'owner', subscriptionFor('owner-chat'), 204);
   const payload = form({ kind: 'message', id: randomUUID() });
   payload.set('files', new Blob(['mock voice'], { type: 'audio/mp4' }), '语音留言.m4a');
   const { task: spoken } = await post(path + '/actions', 'lin', payload);
+  await verifyTaskNotice(task.id, spoken.version, 'owner', task.title, '[小林]发来附件');
   const file = spoken.events.at(-1).attachments[0];
   const transcript = path + '/files/' + file.id + '/transcript';
   const calls = asrCalls;

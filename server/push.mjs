@@ -3,7 +3,7 @@ import webpush from 'web-push';
 
 const oneLine = value => (value ?? '').replace(/\s+/gu, ' ').trim();
 
-export function taskNotice(task, action) {
+export function taskNotice(task, { action, senderName } = {}) {
   const event = task.events.at(-1);
   const assignment = event.kind === 'created' || event.kind === 'assign';
   const content = assignment ? { text: task.description, attachments: task.attachments } : event;
@@ -11,6 +11,9 @@ export function taskNotice(task, action) {
   const description = oneLine(content.text);
   const characters = Array.from(description);
   const preview = characters.length > 120 ? characters.slice(0, 119).join('') + '…' : description;
+  const sender = oneLine(senderName);
+  if (sender) return { title, body: `[${sender}]${preview || '发来附件'}` };
+
   return {
     title: action ? `${action} · ${title}` : title,
     body: preview || (content.attachments?.length ? '打开任务查看附件。' : '打开任务查看详情。'),

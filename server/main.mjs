@@ -80,9 +80,9 @@ api.get('/board', async (req, res) => {
     badge: badgeFor(tasks, person.id), pushKey: push.publicKey, pushEnabled: bound, tasks });
 });
 
-function notify(person, task, action) {
+function notify(person, task, options) {
   const eventId = task.id + '-' + task.version;
-  const { title, body } = taskNotice(task, action);
+  const { title, body } = taskNotice(task, options);
   void live.seenBy(person, task.id, task.version).then(seen => {
     if (!seen) return push.send(person, title, body, task.id, eventId);
   })
@@ -287,8 +287,10 @@ api.post('/tasks/:id/actions', media.upload, async (req, res, next) => {
   }
   if (duplicate) await media.discard(req);
   else if (kind === 'message') {
-    for (const person of participants(task)) if (person !== req.person.id) notify(person, task, '新消息');
-  } else if (action.notice) notify(task[action.notice[0]], task, action.notice[1]);
+    for (const person of participants(task)) {
+      if (person !== req.person.id) notify(person, task, { senderName: req.person.name });
+    }
+  } else if (action.notice) notify(task[action.notice[0]], task, { action: action.notice[1] });
   res.json({ task });
 });
 
