@@ -1,0 +1,828 @@
+import { optimizeImage } from './lossless.js';
+
+const root = document.querySelector('#app');
+const toast = document.querySelector('#toast');
+const api = location.origin === 'https://web-j.escnsoft.com' ? 'https://api-erpapp.escnsoft.com/taskdesk' : '/taskdesk-api';
+const sessionKey = 'taskdesk-session-v2';
+const deviceKey = 'taskdesk-device';
+const device = localStorage.getItem(deviceKey) || crypto.randomUUID();
+localStorage.setItem(deviceKey, device);
+localStorage.removeItem('taskdesk-demo-session');
+const labels = { todo: '待处理', doing: '进行中', blocked: '有阻塞', review: '待确认', returned: '待修改', done: '已完成' };
+const actions = { created: '派发任务', start: '开始处理', block: '反馈阻塞', reply: '补充说明', submit: '提交成果', approve: '确认完成', return: '退回修改', assign: '转派任务' };
+const draft = () => ({ files: [], id: crypto.randomUUID() });
+let session = readSession();
+let board;
+let members;
+let tab = 'inbox';
+let teamGroup = '';
+let newDraft = draft();
+let actionDraft = draft();
+let recorder;
+let pressing;
+let pendingForm;
+let toastTimer;
+let renderVersion = 0;
+let routeKey;
+const mediaUrls = new Set();
+
+function readSession() {
+  try { return JSON.parse(localStorage.getItem(sessionKey)) || null; } catch { return null; }
+}
+const escapeMap = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const e = value => String(value ?? '').replace(/[&<>"']/g, character => escapeMap[character]);
+const route = () => location.hash.slice(1) || '/';
+const ipad = /Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1;
+const manager = () => board?.person.role === 'manager';
+const personName = id => board.people.find(person => person.id === id)?.name || '成员';
+const dateText = date => date ? `${Number(date.slice(5, 7))}月${Number(date.slice(8, 10))}日截止` : '';
+const meta = (...parts) => parts.filter(Boolean).map(e).join(' · ');
+const brand = '<a class="brand" href="#/"><img src="./icons/taskdesk-192.png" alt="">TaskDesk<span>设计部</span></a>';
+const back = '<a class="back" href="#/">‹ 工作台</a>';
+const badge = status => `<span class="status ${status}">${labels[status]}</span>`;
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const onIphone = /iPhone|iPad|iPod/.test(navigator.userAgent);
+const worker = 'serviceWorker' in navigator
+  ? navigator.serviceWorker.register('./sw.js', { scope: './' }).then(() => navigator.serviceWorker.ready).catch(() => null)
+  : Promise.resolve(null);
+let activeWorker;
+void worker.then(registration => { activeWorker = registration; });
+
+async function request(path, { token = session?.token, body, method = 'GET', file = false } = {}) {
+  const headers = new Headers();
+  if (token) headers.set('Authorization', 'Bearer ' + token);
+  if (body && !(body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+    body = JSON.stringify(body);
+  }
+  const response = await fetch(api + path, { headers, body, method });
+  if (!response.ok) {
+    const value = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(value.error || '请求失败，请重试'), { status: response.status, token });
+  }
+  if (response.status === 204) return;
+  if (file && !response.headers.get('content-type')?.includes('application/json')) return response.blob();
+  return response.json();
+}
+
+function flash(message) {
+  toast.textContent = message;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3000);
+}
+
+function navigate(path, replace = true) {
+  if (path !== route() || replace) history[replace ? 'replaceState' : 'pushState'](null, '', '#' + path);
+  showRoute();
+}
+
+function badgeCount() {
+  if (board && !board.person.mustChange) void Promise.resolve(navigator.setAppBadge?.(board.badge)).catch(() => {});
+}
+
+async function refresh() {
+  const snapshot = session;
+  if (!snapshot) return;
+  const data = await request('/board', { token: snapshot.token });
+  if (session !== snapshot || data.binding !== snapshot.binding) return;
+  board = data;
+  badgeCount();
+}
+
+async function syncBinding(value) {
+  if (!('caches' in window)) return;
+  const registration = activeWorker || await Promise.race([worker, new Promise(resolve => setTimeout(resolve, 750))]);
+  if (registration?.active) {
+    const acknowledged = await new Promise(resolve => {
+      const channel = new MessageChannel();
+      const timeout = setTimeout(() => { channel.port1.close(); resolve(false); }, 750);
+      channel.port1.onmessage = () => {
+        clearTimeout(timeout);
+        channel.port1.close();
+        resolve(true);
+      };
+      registration.active.postMessage({ type: 'taskdesk-bind', value }, [channel.port2]);
+    });
+    if (acknowledged) return;
+  }
+  const state = await caches.open('taskdesk-device-v1');
+  const address = new URL('./_device', location.href).href;
+  if (value) await state.put(address, new Response(JSON.stringify(value)));
+  else await state.delete(address);
+  for (const notification of await registration?.getNotifications() || []) notification.close();
+  await navigator.clearAppBadge?.();
+}
+
+let sessionChange = Promise.resolve();
+function useSession(next, persist = true, expected) {
+  const current = sessionChange.then(async () => {
+    if (expected && session !== expected) return;
+    if (!persist && readSession()?.binding !== next?.binding) return;
+    if (session?.binding === next?.binding && board) return;
+    const previous = session;
+    session = next;
+    board = undefined;
+    members = undefined;
+    tab = 'inbox';
+    teamGroup = '';
+    newDraft = draft();
+    actionDraft = draft();
+    if (!next || previous?.binding !== next.binding) history.replaceState(null, '', '#/');
+    if (persist) {
+      if (next) localStorage.setItem(sessionKey, JSON.stringify(next));
+      else localStorage.removeItem(sessionKey);
+    }
+    showRoute();
+    await syncBinding(next ? { id: next.binding, person: next.person.id } : null).catch(() => {});
+    if (next) {
+      await refresh();
+      showRoute();
+    }
+  });
+  sessionChange = current.catch(() => {});
+  return current;
+}
+
+async function logout({ remote = true } = {}) {
+  const previous = session;
+  await useSession(null, true, previous);
+  if (remote && previous) await request('/session/logout', { method: 'POST', token: previous.token }).catch(() => {});
+}
+
+function entryMarkup() {
+  return `<main class="login">
+    ${brand}
+    <section class="panel"><h1>任务工作台</h1>
+      <form id="login">
+        <label class="field">手机号<input name="phone" type="tel" inputmode="tel" autocomplete="username" maxlength="20" required></label>
+        <label class="field">密码<input name="password" type="password" autocomplete="current-password" maxlength="128" required></label>
+        <p id="form-error" class="error" role="alert"></p>
+        <button class="primary">登录</button>
+      </form>
+      <p class="meta">首次登录请用手机号作为密码</p>
+    </section>
+  </main>`;
+}
+
+function passwordMarkup() {
+  return `<main class="login">${brand}<section class="panel">
+    <h1>设置新密码</h1><p class="meta">修改临时密码后即可进入工作台</p>
+    <form id="password">
+      <label class="field">当前密码<input name="current" type="password" autocomplete="current-password" required></label>
+      <label class="field">新密码<input name="password" type="password" autocomplete="new-password" minlength="10" maxlength="128" required placeholder="至少 10 个字符"></label>
+      <p id="form-error" class="error" role="alert"></p>
+      <button class="primary">保存密码</button>
+      <button class="plain" id="logout" type="button">换一个账号</button>
+    </form></section></main>`;
+}
+
+function taskList(tasks, empty = '暂无任务') {
+  if (!tasks.length) return `<p class="empty">${empty}</p>`;
+  return `<ul class="task-list">${tasks.map(task => `<li><a class="task-row" href="#/task/${e(task.id)}">
+    <span><strong>${e(task.title)}</strong><small>${meta(manager() ? personName(task.assignee) : null, personName(task.creator) + '派单', dateText(task.due))}</small></span>
+    ${badge(task.status)}</a></li>`).join('')}</ul>`;
+}
+
+function employees() {
+  return board.people.filter(person => person.role === 'employee' && person.active);
+}
+function workFor(id) {
+  return board.tasks.filter(task => task.assignee === id && task.status !== 'done');
+}
+function employeeOptions(value = '', excluded = '') {
+  return board.groups.map(group => {
+    const list = employees().filter(person => person.group === group && person.id !== excluded);
+    if (!list.length) return '';
+    return `<optgroup label="${e(group)}">${list.map(person =>
+      `<option value="${e(person.id)}"${person.id === value ? ' selected' : ''}>${e(person.name)} · ${workFor(person.id).length} 项未完成</option>`).join('')}</optgroup>`;
+  }).join('');
+}
+
+function notificationHint() {
+  if (board.pushEnabled || !board.pushKey) return '';
+  if (onIphone && !standalone()) return `<div class="notice"><span>添加到主屏幕，接收任务通知</span><a href="#/settings">查看</a></div>`;
+  if (globalThis.Notification?.permission === 'denied') return `<div class="notice"><span>通知已关闭</span><a href="#/settings">设置</a></div>`;
+  return `<div class="notice"><span>接收任务通知</span><button type="button" class="plain" id="enable-push">开启</button></div>`;
+}
+
+function boardMarkup() {
+  const tasks = board.tasks;
+  const pending = manager() ? tasks.filter(task => task.status === 'review' && task.reviewer === board.person.id)
+    : tasks.filter(task => ['todo', 'returned'].includes(task.status));
+  const blocked = manager() ? tasks.filter(task => task.status === 'blocked' && task.creator === board.person.id) : [];
+  const options = manager() ? [['inbox', '待我确认', pending.length], ['team', '团队任务'], ['all', '全部']]
+    : [['inbox', '待处理', pending.length], ['working', '进行中'], ['all', '全部']];
+  let list;
+  if (tab === 'team' && manager()) {
+    const groups = board.groups.map(group => {
+      const people = board.people.filter(person => person.role === 'employee' && person.group === group &&
+        (person.active || workFor(person.id).length));
+      return `<section class="team"><h2>${e(group)}</h2>${people.map(person => `<details>
+        <summary>${e(person.name)} <span class="meta">${workFor(person.id).length} 项未完成</span></summary>${taskList(workFor(person.id))}
+      </details>`).join('') || '<p class="meta">暂无成员</p>'}</section>`;
+    });
+    list = `<div class="filter"><label for="team-group">部门</label><select id="team-group"><option value="">全部</option>${board.groups.map(group =>
+      `<option${teamGroup === group ? ' selected' : ''}>${e(group)}</option>`).join('')}</select></div>` +
+      groups.filter((_, index) => !teamGroup || teamGroup === board.groups[index]).join('');
+  } else if (tab === 'all') list = taskList(tasks);
+  else if (tab === 'working' && !manager()) list = taskList(tasks.filter(task => ['doing', 'blocked', 'review'].includes(task.status)));
+  else list = taskList(pending, manager() ? '暂无待确认任务' : '暂无待处理任务') +
+    (blocked.length ? `<h2 class="subhead">待跟进</h2>${taskList(blocked)}` : '');
+  return `<main class="${manager() ? 'with-footer' : ''}">
+    <div class="heading"><h1>${manager() ? '任务工作台' : '我的任务'}</h1>
+      ${manager() ? '<a class="secondary" href="#/people">人员管理</a>' : ''}</div>
+    ${notificationHint()}
+    <nav class="tabs" aria-label="任务列表">${options.map(([id, name, count]) =>
+      `<button type="button" data-tab="${id}" aria-pressed="${tab === id}">${name}${count ? ` <span>${count}</span>` : ''}</button>`).join('')}</nav>
+    ${list}
+    ${manager() ? '<div class="fixed-foot"><a class="primary" href="#/new">＋ 新建任务</a></div>' : ''}
+  </main>`;
+}
+
+function fileInputs() {
+  return `<input hidden type="file" id="camera" accept="image/*" capture="environment">
+    <input hidden type="file" id="video" accept="video/*" capture="environment">
+    <input hidden type="file" id="media" accept="image/*,video/*,audio/*" multiple>`;
+}
+function picker() {
+  return `<div class="actions"><button class="plain" type="button" data-picker="camera">拍照</button>
+    <button class="plain" type="button" data-picker="video">拍视频</button>
+    <button class="plain" type="button" data-picker="media">选附件</button></div>`;
+}
+
+function attachmentDraftMarkup(value) {
+  return value.files.map(({ file, state, voice }, index) => `<div class="picked-item"><span>${e(file.name)}${state === 'working' ? ' · 正在压缩' : ''}</span>
+    ${voice ? `<button class="plain" type="button" data-transcribe="${index}">转写</button>` : ''}
+    <button class="plain" type="button" data-remove="${index}" aria-label="移除${e(file.name)}">移除</button></div>`).join('');
+}
+
+function workloadMarkup(id) {
+  if (!id) return '';
+  const list = workFor(id);
+  return `<details class="workload" open><summary>${e(personName(id))}手上有 ${list.length} 项未完成任务</summary>
+    ${list.map(task => `<div class="task-row"><span><strong>${e(task.title)}</strong><small>${meta(personName(task.creator) + '派单', dateText(task.due))}</small></span>${badge(task.status)}</div>`).join('')}
+  </details>`;
+}
+
+function composeMarkup() {
+  return `<main class="with-footer">${back}<h1>新建任务</h1>
+    <form id="new-task" class="compose">
+      <label class="field">执行人<select name="assignee" required><option value="">按部门选择员工</option>${employeeOptions(newDraft.assignee)}</select></label>
+      <div id="workload">${workloadMarkup(newDraft.assignee)}</div>
+      <label class="field">任务说明<textarea name="description" rows="6" maxlength="2000" placeholder="说清要改哪里、交什么">${e(newDraft.description)}</textarea></label>
+      <label class="field title-field">任务标题<input name="title" maxlength="100" value="${e(newDraft.title)}" placeholder="自动生成，可修改"></label>
+      <label class="due">截止日期 <input type="date" name="due" value="${e(newDraft.due)}"></label>
+      <div id="picked" class="file-list">${attachmentDraftMarkup(newDraft)}</div>${fileInputs()}
+      <p id="form-error" class="error" role="alert"></p>
+      <div class="fixed-foot composer-foot">
+        <p id="voice-status" class="meta" role="status"></p>
+        <div class="composer-actions">
+          <button class="secondary" id="focus-text" type="button">打字</button>
+          <button class="secondary hold" id="hold" type="button" aria-label="按住说话，或用键盘开始与结束录音">按住说话</button>
+          <button class="secondary more" id="toggle-picker" type="button" aria-label="添加附件" aria-expanded="false">＋</button>
+          <button class="primary" id="send-task">派单</button>
+        </div>
+        <div id="picker-menu" hidden>${picker()}</div>
+      </div>
+    </form></main>`;
+}
+
+function fileMarkup(task, files) {
+  return files.length ? `<div class="file-list">${files.map(file => `<div class="file-item">
+    <button class="secondary" type="button" data-file="${e(file.id)}" data-task="${e(task.id)}" data-type="${e(file.type)}" data-name="${e(file.name)}">查看 ${e(file.name || '附件')}</button>
+  </div>`).join('')}</div>` : '';
+}
+
+function taskActions(task) {
+  const id = board.person.id;
+  const reviewing = task.status === 'review' && task.reviewer === id;
+  const reply = task.status === 'blocked' && task.creator === id;
+  const handling = !manager() && task.assignee === id && ['todo', 'doing', 'returned', 'blocked'].includes(task.status);
+  const act = (value, label, style) => `<button class="${style}" name="kind" value="${value}">${label}</button>`;
+  if (!reviewing && !reply && !handling) return '';
+  const buttons = reviewing ? act('return', '退回修改', 'danger') + act('approve', '确认完成', 'primary')
+    : reply ? act('reply', '发送补充说明', 'primary') :
+      (task.status !== 'doing' ? act('start', task.status === 'todo' ? '开始处理' : '继续处理', 'secondary') : '') +
+      (task.status !== 'blocked' ? act('block', '反馈阻塞', 'secondary') : '') + act('submit', '提交成果', 'primary');
+  return `<section class="panel"><h2>${reviewing ? '成果验收' : reply ? '跟进阻塞' : '任务处理'}</h2>
+    <form id="task-action" data-task="${e(task.id)}">
+      <input type="hidden" name="version" value="${task.version}">
+      <label class="field">${reviewing ? '验收意见' : '说明'}<textarea name="note" rows="3" maxlength="2000" placeholder="${reviewing ? '退回时请写清要改哪里' : '可以写说明或附图'}">${e(actionDraft.note)}</textarea></label>
+      ${fileInputs()}<div class="actions"><button id="record" type="button" class="secondary">录语音</button>${picker()}</div>
+      <p id="voice-status" class="meta" role="status"></p>
+      <div id="picked" class="file-list">${attachmentDraftMarkup(actionDraft)}</div>
+      <p id="form-error" class="error" role="alert"></p><div class="actions">${buttons}</div>
+    </form></section>`;
+}
+
+function detailMarkup(task) {
+  if (!task) return `<main>${back}<p class="empty">找不到这项任务</p></main>`;
+  const latest = task.events.findLast(event => ['submit', 'return', 'approve', 'block', 'reply'].includes(event.kind));
+  const history = event => `<li><strong>${actions[event.kind] || '更新任务'}</strong>
+    <small class="meta">${meta(personName(event.by), new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(event.at)))}</small>
+    ${event.text ? `<p class="description">${e(event.text)}</p>` : ''}${fileMarkup(task, event.attachments)}</li>`;
+  const assign = manager() && task.status !== 'done' ? `<details class="panel"><summary>转派任务</summary>
+    <form id="assign" data-task="${e(task.id)}"><input type="hidden" name="version" value="${task.version}">
+    <label class="field">新执行人<select name="assignee" required><option value="">选择在岗员工</option>${employeeOptions('', task.assignee)}</select></label>
+    <p class="error" role="alert"></p><button class="secondary">确认转派</button></form></details>` : '';
+  return `<main>${back}<section class="panel task-head"><div class="heading"><h1>${e(task.title)}</h1>${badge(task.status)}</div>
+    <p class="meta">${meta(personName(task.creator) + '派单', personName(task.assignee) + '执行', dateText(task.due))}</p>
+    ${task.reviewer !== task.creator ? `<p class="meta">${e(personName(task.reviewer))}确认</p>` : ''}
+    <p class="description">${e(task.description)}</p>${fileMarkup(task, task.attachments)}
+  </section>${latest ? `<section class="panel"><h2>最新进展</h2><ol class="events">${history(latest)}</ol></section>` : ''}
+  ${taskActions(task)}${assign}
+  <details class="panel"><summary>任务记录</summary><ol class="events">${[...task.events].reverse().map(history).join('')}</ol></details>
+  </main>`;
+}
+
+function memberFields(person = {}) {
+  return `<label class="field">姓名<input name="name" value="${e(person.name)}" maxlength="30" required></label>
+    <label class="field">手机号<input name="phone" value="${e(person.phone)}" type="tel" inputmode="tel" maxlength="20" required></label>
+    <div class="department-field">
+      <label class="field">部门<input name="group" value="${e(person.group)}" maxlength="40" autocomplete="off" required placeholder="输入部门名称"></label>
+      <div class="department-suggestions" role="group" aria-label="已有部门" hidden></div>
+    </div>`;
+}
+
+function departmentSuggestions(field) {
+  const panel = field.closest('.department-field').querySelector('.department-suggestions');
+  const key = value => value.normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
+  const query = key(field.value);
+  const options = (members?.groups || []).filter(name => key(name).includes(query));
+  options.sort((left, right) => Number(key(right).startsWith(query)) - Number(key(left).startsWith(query)));
+  panel.innerHTML = options.slice(0, 6).map(name =>
+    `<button class="secondary" type="button" data-department="${e(name)}">${e(name)}</button>`).join('');
+  panel.hidden = !options.length;
+}
+function membersMarkup() {
+  const { people: list, groups } = members;
+  return `<main>${back}<h1>人员管理</h1>
+    <details class="panel" ${list.length ? '' : 'open'}><summary>新增员工</summary><form id="member-new">
+      ${memberFields()}<p class="meta">首次登录用手机号作为密码</p><p class="error" role="alert"></p><button class="primary">开通账号</button></form></details>
+    ${groups.map(group => `<section class="team"><h2>${e(group)}</h2>${list.filter(person => person.group === group).map(person =>
+      `<details class="panel"><summary>${e(person.name)} <span class="meta">${e(person.phone || '未开通')} · ${person.active ? '在岗' : '已停用'}</span></summary>
+      <form data-member="${e(person.id)}">${memberFields(person)}<p class="error" role="alert"></p><div class="actions">
+        <button class="primary" name="kind" value="edit">保存</button><button class="secondary" name="kind" value="reset" formnovalidate>重置密码</button>
+        <button class="${person.active ? 'danger' : 'secondary'}" name="kind" value="${person.active ? 'disable' : 'enable'}" formnovalidate>${person.active ? '停用' : '启用'}</button>
+      </div></form></details>`).join('') || '<p class="meta">暂无成员</p>'}</section>`).join('')}</main>`;
+}
+
+function settingsMarkup() {
+  const hint = onIphone && !standalone() ? 'Safari → 分享 → 添加到主屏幕，再打开工作台。'
+    : globalThis.Notification?.permission === 'denied' ? '请在系统设置里允许 TaskDesk 通知。'
+      : board.pushEnabled ? '通知已开启' : '开启后接收派单与交稿提醒';
+  return `<main>${back}<section class="panel"><h1>账号与通知</h1><p>${e(board.person.name)}</p><p class="meta">${e(hint)}</p>
+    <div class="actions">
+      ${board.pushKey && !(onIphone && !standalone()) ? `<button class="secondary" id="${board.pushEnabled ? 'test-push' : 'enable-push'}">${board.pushEnabled ? '测试通知' : '开启通知'}</button>` : ''}
+      <button class="secondary" id="logout">退出账号</button>
+    </div></section></main>`;
+}
+
+function currentDraft() {
+  return route() === '/new' ? newDraft : actionDraft;
+}
+
+function showRoute() {
+  const path = route();
+  if (path !== routeKey) {
+    if (pressing) pressing.released = true;
+    if (recorder?.state === 'recording') recorder.stop();
+    if (routeKey?.startsWith('/task/') && path !== routeKey) actionDraft = draft();
+    routeKey = path;
+    root.scrollTop = 0;
+  }
+  renderVersion++;
+  mediaUrls.forEach(url => URL.revokeObjectURL(url));
+  mediaUrls.clear();
+  if (!session) root.innerHTML = entryMarkup();
+  else if (!board) root.innerHTML = '<p class="loading">正在打开工作台…</p>';
+  else if (board.person.mustChange) root.innerHTML = passwordMarkup();
+  else {
+    let content = boardMarkup();
+    if (path === '/new' && manager()) content = composeMarkup();
+    else if (path === '/people' && manager()) content = members ? membersMarkup() : `<main>${back}<p class="loading">正在读取人员…</p></main>`;
+    else if (path === '/settings') content = settingsMarkup();
+    else if (path.startsWith('/task/')) content = detailMarkup(board.tasks.find(task => task.id === path.slice(6)));
+    root.innerHTML = `<header class="top">${brand}<a class="person" href="#/settings">${e(board.person.name)}</a></header>${content}`;
+  }
+}
+
+async function fetchMembers() {
+  if (!manager() || route() !== '/people') return;
+  const user = session;
+  try {
+    const result = await request('/accounts');
+    if (session === user && route() === '/people') {
+      members = result;
+      showRoute();
+    }
+  } catch (error) { await handleError(error); }
+}
+
+function showFiles() {
+  const picked = document.querySelector('#picked');
+  if (picked) picked.innerHTML = attachmentDraftMarkup(currentDraft());
+}
+
+function addFile(file, voice = false) {
+  const value = currentDraft();
+  if (value.files.length >= 3) { flash('最多添加 3 个附件'); return; }
+  if (file.size > 45 * 1024 * 1024) { flash('附件过大'); return; }
+  const entry = { file, voice: voice || file.type.startsWith('audio/'), state: file.type === 'image/png' ? 'working' : '' };
+  value.files.push(entry);
+  showFiles();
+  entry.ready = optimizeImage(file).then(result => {
+    entry.file = result;
+    entry.state = '';
+    if (value === currentDraft()) showFiles();
+  });
+  return entry;
+}
+
+function voiceStatus(message) {
+  const status = root.querySelector('#voice-status');
+  if (status) status.textContent = message;
+}
+
+async function transcribe(entry) {
+  if (!entry?.voice || entry.transcribing) return;
+  const value = currentDraft();
+  const user = session;
+  const field = route() === '/new' ? 'description' : 'note';
+  entry.transcribing = true;
+  voiceStatus('正在转写…');
+  try {
+    const data = new FormData();
+    data.append('audio', entry.file, entry.file.name);
+    const result = await request('/asr', { method: 'POST', body: data });
+    if (session !== user || value !== currentDraft() || !value.files.includes(entry)) return;
+    if (entry.transcript) { voiceStatus('这段录音已转写'); return; }
+    entry.transcript = true;
+    value[field] = [value[field], result.text].filter(Boolean).join('\n').slice(0, 2000);
+    const description = root.querySelector('[name="' + field + '"]');
+    if (description) description.value = value[field];
+    if (field === 'description' && !value.title) {
+      value.title = result.title;
+      root.querySelector('[name="title"]').value = result.title;
+    }
+    voiceStatus('已转写，可修改');
+  } catch (error) {
+    if (session === user && value === currentDraft()) {
+      if (error.status === 401) await handleError(error);
+      else voiceStatus(error.message + '，可手动填写');
+    }
+  } finally { entry.transcribing = false; }
+}
+
+async function startRecording(button, hold) {
+  if (!navigator.mediaDevices?.getUserMedia || !globalThis.MediaRecorder) {
+    return flash('麦克风不可用，可以上传已有录音');
+  }
+  const version = renderVersion;
+  const form = currentDraft();
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  if (version !== renderVersion || hold?.released) {
+    stream.getTracks().forEach(track => track.stop());
+    return;
+  }
+  let local;
+  try {
+    local = new MediaRecorder(stream);
+    recorder = local;
+    const chunks = [];
+    local.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
+    const timeout = setTimeout(() => { if (local.state === 'recording') local.stop(); }, 90_000);
+    local.onstop = () => {
+      clearTimeout(timeout);
+      stream.getTracks().forEach(track => track.stop());
+      if (recorder === local) recorder = undefined;
+      button.textContent = button.id === 'hold' ? '按住说话' : '录语音';
+      if (version !== renderVersion || form !== currentDraft()) return;
+      if (!chunks.length) return voiceStatus(hold?.cancelled ? '已取消录音' : '录音太短，请再试一次');
+      if (hold?.cancelled) return voiceStatus('已取消录音');
+      const type = (local.mimeType || chunks[0].type || 'audio/mp4').split(';')[0];
+      const ext = type.includes('webm') ? 'webm' : type.includes('ogg') ? 'ogg' : 'm4a';
+      const entry = addFile(new File(chunks, '语音留言.' + ext, { type }), true);
+      void transcribe(entry);
+    };
+    local.start();
+    button.textContent = hold ? '松开结束' : '结束录音';
+    voiceStatus(hold ? '正在录音，上滑松开可取消' : '正在录音…');
+  } catch (error) {
+    stream.getTracks().forEach(track => track.stop());
+    throw error;
+  }
+}
+
+function stopRecording() {
+  if (recorder?.state === 'recording') recorder.stop();
+}
+
+function pushKey(value) {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')), char => char.charCodeAt(0));
+}
+
+async function enablePush() {
+  if (!globalThis.Notification || !globalThis.PushManager) throw new Error('请添加到主屏幕，再打开工作台开启通知');
+  if (!activeWorker) throw new Error('正在准备通知，请稍后再试');
+  const snapshot = session;
+  if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') {
+    throw new Error('请在系统设置里允许 TaskDesk 通知');
+  }
+  if (session !== snapshot) return;
+  let subscription = await activeWorker.pushManager.getSubscription();
+  if (!subscription) {
+    subscription = await activeWorker.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: pushKey(board.pushKey) });
+  }
+  if (session !== snapshot) return;
+  await syncBinding({ id: snapshot.binding, person: snapshot.person.id });
+  await request('/push/subscribe', { token: snapshot.token, method: 'POST', body: subscription.toJSON() });
+  await refresh();
+  showRoute();
+  flash('通知已开启');
+}
+
+async function showFile(button, full = false) {
+  const { task, file, type, name } = button.dataset;
+  const image = /^image\/(jpeg|png|webp|gif|heic|heif)$/.test(type);
+  const response = await request('/tasks/' + task + '/files/' + file + (image && !full ? '?preview=1' : ''), { file: true });
+  if (!button.isConnected) return;
+  const url = response instanceof Blob ? URL.createObjectURL(response) : response.url;
+  if (response instanceof Blob) mediaUrls.add(url);
+  const kind = type.split('/')[0];
+  const item = document.createElement(image ? 'img' : ['audio', 'video'].includes(kind) ? kind : 'a');
+  if (item.tagName === 'A') {
+    item.href = url;
+    item.download = name;
+    item.textContent = '下载附件';
+  } else {
+    item.src = url;
+    if (image) item.alt = name;
+    else { item.controls = true; item.playsInline = true; item.preload = 'metadata'; }
+  }
+  if (image && !full) {
+    button.textContent = '查看原图';
+    button.dataset.full = '1';
+    const previous = button.parentElement.querySelector('img');
+    if (previous) previous.replaceWith(item);
+    else button.before(item);
+  } else if (image && full) {
+    button.parentElement.querySelector('img')?.replaceWith(item);
+    button.remove();
+  } else button.replaceWith(item);
+}
+
+async function handleError(error, form) {
+  if (error.status === 401 && error.token && error.token !== session?.token) return;
+  if (error.status === 401 && session) {
+    await logout({ remote: false });
+    flash('当前登录已失效，请重新登录');
+  } else {
+    const output = form?.querySelector('.error');
+    if (output) output.textContent = error.message;
+    else flash(error.message || '操作失败，请重试');
+  }
+}
+
+root.addEventListener('input', event => {
+  const field = event.target;
+  if (field.name === 'group') departmentSuggestions(field);
+  if (field.form?.id === 'new-task') newDraft[field.name] = field.value;
+  if (field.form?.id === 'task-action' && field.name === 'note') actionDraft.note = field.value;
+});
+root.addEventListener('change', event => {
+  const field = event.target;
+  if (field.type === 'file') {
+    Array.from(field.files).forEach(file => addFile(file));
+    field.value = '';
+  } else if (field.id === 'team-group') {
+    teamGroup = field.value;
+    showRoute();
+  } else if (field.name === 'assignee' && field.form?.id === 'new-task') {
+    newDraft.assignee = field.value;
+    root.querySelector('#workload').innerHTML = workloadMarkup(field.value);
+  }
+});
+root.addEventListener('focusin', event => {
+  if (event.target.name === 'group') departmentSuggestions(event.target);
+});
+root.addEventListener('focusout', event => {
+  const field = event.target.closest('.department-field');
+  if (field && !field.contains(event.relatedTarget)) field.querySelector('.department-suggestions').hidden = true;
+});
+root.addEventListener('keydown', event => {
+  const field = event.target.closest('.department-field');
+  if (field && event.key === 'Escape') {
+    field.querySelector('[name="group"]').focus();
+    field.querySelector('.department-suggestions').hidden = true;
+  }
+});
+root.addEventListener('pointerdown', event => {
+  if (event.target.closest('[data-department]')) {
+    event.preventDefault();
+    return;
+  }
+  const button = event.target.closest('#hold');
+  if (!button || event.button !== 0 || pressing || recorder?.state === 'recording') return;
+  event.preventDefault();
+  button.setPointerCapture(event.pointerId);
+  const gesture = { y: event.clientY };
+  pressing = gesture;
+  voiceStatus('正在开启麦克风…');
+  void startRecording(button, gesture).catch(() => voiceStatus('请允许使用麦克风'));
+});
+function release(event, cancelled = false) {
+  if (!pressing || !event.target.closest('#hold')) return;
+  pressing.released = true;
+  pressing.cancelled = cancelled || pressing.y - event.clientY > 55;
+  if (!recorder) voiceStatus('按住说话');
+  pressing = undefined;
+  stopRecording();
+}
+root.addEventListener('pointerup', event => release(event));
+root.addEventListener('pointercancel', event => release(event, true));
+root.addEventListener('contextmenu', event => { if (event.target.closest('#hold')) event.preventDefault(); });
+
+root.addEventListener('click', async event => {
+  const link = event.target.closest('a[href^="#"]');
+  if (link) {
+    event.preventDefault();
+    const path = link.hash.slice(1);
+    navigate(path);
+    if (path === '/people') await fetchMembers();
+    return;
+  }
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.dataset.department) {
+    const field = button.closest('.department-field');
+    const input = field.querySelector('[name="group"]');
+    input.value = button.dataset.department;
+    input.focus();
+    field.querySelector('.department-suggestions').hidden = true;
+    return;
+  }
+  const { tab: selected, picker: target, remove, file, transcribe: voice } = button.dataset;
+  try {
+    if (selected) { tab = selected; showRoute(); }
+    if (target) root.querySelector('#' + target)?.click();
+    if (remove !== undefined) { currentDraft().files.splice(Number(remove), 1); showFiles(); }
+    if (voice !== undefined) await transcribe(currentDraft().files[Number(voice)]);
+    if (file) await showFile(button, button.dataset.full === '1');
+    if (button.id === 'focus-text') root.querySelector('[name="description"]').focus();
+    if (button.id === 'toggle-picker') {
+      const menu = root.querySelector('#picker-menu');
+      menu.hidden = !menu.hidden;
+      button.setAttribute('aria-expanded', !menu.hidden);
+    }
+    if (button.id === 'record' || (button.id === 'hold' && event.detail === 0)) {
+      if (recorder?.state === 'recording') stopRecording();
+      else await startRecording(button);
+    }
+    if (button.id === 'enable-push') {
+      button.disabled = true;
+      try { await enablePush(); }
+      finally { button.disabled = false; }
+    }
+    if (button.id === 'test-push') {
+      await request('/push/test', { method: 'POST' });
+      flash('已发送测试通知');
+    }
+    if (button.id === 'logout') await logout();
+    if (button.id === 'reload') location.reload();
+  } catch (error) { await handleError(error); }
+});
+
+root.addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.target;
+  if (pendingForm === form) return;
+  const submitter = event.submitter;
+  const values = new FormData(form);
+  if (submitter?.name) values.set(submitter.name, submitter.value);
+  const body = Object.fromEntries(values);
+  const buttons = [...form.querySelectorAll('button')];
+  if (recorder || pressing) return flash('请先结束录音');
+  if (form.dataset.member && ['reset', 'disable'].includes(body.kind) &&
+      !confirm(body.kind === 'reset' ? '将密码重置为员工手机号？' : '停用这位员工的账号？')) return;
+  pendingForm = form;
+  buttons.forEach(button => { button.disabled = true; });
+  const snapshot = session;
+  try {
+    if (form.id === 'login') {
+      const data = await request('/session', { method: 'POST', body: { ...body, device, ipad } });
+      await useSession(data);
+      return;
+    }
+    if (form.id === 'password') {
+      const data = await request('/session/password', { method: 'POST', body });
+      if (session !== snapshot) return;
+      await useSession(data);
+      flash('密码已更新');
+      return;
+    }
+    if (form.id === 'member-new' || form.dataset.member) {
+      const id = form.dataset.member;
+      await request(id ? '/accounts/' + id : '/accounts', { method: 'POST', body });
+      if (session !== snapshot) return;
+      await refresh();
+      await fetchMembers();
+      flash(form.id === 'member-new' ? '账号已开通' : body.kind === 'reset' ? '已重置为手机号' : '已保存');
+      return;
+    }
+    const creating = form.id === 'new-task';
+    const assigning = form.id === 'assign';
+    if (!creating && form.id !== 'task-action' && !assigning) return;
+    if (assigning) values.set('kind', 'assign');
+    else {
+      const value = currentDraft();
+      if (value.files.some(entry => entry.transcribing)) throw new Error('正在转写，请稍候');
+      if (creating) values.set('id', value.id);
+      for (const entry of value.files) {
+        await entry.ready;
+        if (entry.file.size > 15 * 1024 * 1024) throw new Error(entry.file.name + '超过 15 MB');
+        values.append('files', entry.file, entry.file.name);
+      }
+    }
+    if (session !== snapshot) return;
+    const result = await request(creating ? '/tasks' : '/tasks/' + form.dataset.task + '/actions', { method: 'POST', body: values });
+    if (session !== snapshot) return;
+    board.tasks = [result.task, ...board.tasks.filter(task => task.id !== result.task.id)];
+    if (creating) newDraft = draft();
+    else actionDraft = draft();
+    if (creating) navigate('/task/' + result.task.id, true);
+    else showRoute();
+    flash(creating ? '任务已派发' : '任务已更新');
+    void refresh().catch(() => {});
+  } catch (error) {
+    await handleError(error, form);
+  } finally {
+    if (pendingForm === form) pendingForm = undefined;
+    buttons.forEach(button => { button.disabled = false; });
+  }
+});
+
+async function locationChanged() {
+  showRoute();
+  if (route() === '/people') await fetchMembers();
+  else if (session && board && route() !== '/new') {
+    const shown = route();
+    try { await refresh(); if (shown === route() && !pendingForm && document.activeElement?.tagName !== 'TEXTAREA') showRoute(); }
+    catch (error) { if (error.status === 401) await handleError(error); }
+  }
+}
+window.addEventListener('popstate', locationChanged);
+window.addEventListener('hashchange', () => { if (routeKey !== route()) void locationChanged(); });
+window.addEventListener('storage', event => {
+  if (event.key === sessionKey) void useSession(readSession(), false).catch(handleError);
+});
+navigator.serviceWorker?.addEventListener('message', event => {
+  const data = event.data;
+  if (!session || data?.binding !== session.binding || data.person !== session.person.id) return;
+  if (data.type === 'taskdesk-revoked') {
+    void handleError({ status: 401, token: session.token });
+    return;
+  }
+  if (data.type !== 'taskdesk-open') return;
+  navigate('/task/' + data.id);
+  void locationChanged();
+});
+async function checkSession(refreshHome = false) {
+  if (!session || document.visibilityState !== 'visible') return;
+  try {
+    if (refreshHome && board && route() === '/' && !pendingForm) {
+      const current = session;
+      await refresh();
+      if (current === session && route() === '/') showRoute();
+    } else {
+      await request('/session/current');
+    }
+  } catch (error) {
+    if (error.status === 401) await handleError(error);
+  }
+}
+document.addEventListener('visibilitychange', () => { void checkSession(true); });
+window.addEventListener('online', () => { void checkSession(true); });
+setInterval(() => { void checkSession(); }, 15_000);
+if (window.visualViewport) {
+  const resize = () => document.documentElement.style.setProperty('--keyboard',
+    Math.max(0, window.innerHeight - visualViewport.height - visualViewport.offsetTop) + 'px');
+  visualViewport.addEventListener('resize', resize);
+  visualViewport.addEventListener('scroll', resize);
+}
+try {
+  if (session) {
+    await syncBinding({ id: session.binding, person: session.person.id }).catch(() => {});
+    await refresh();
+    showRoute();
+    if (route() === '/people') await fetchMembers();
+  } else {
+    await syncBinding(null).catch(() => {});
+    navigate('/', true);
+  }
+} catch (error) {
+  if (error.status === 401) await logout({ remote: false });
+  else root.innerHTML = '<main class="login"><p>工作台暂时连不上</p><button class="primary" id="reload">重新加载</button></main>';
+}

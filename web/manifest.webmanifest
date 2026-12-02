@@ -1,0 +1,15 @@
+{
+  "id": "./",
+  "name": "TaskDesk 任务工作台",
+  "short_name": "TaskDesk",
+  "lang": "zh-CN",
+  "start_url": "./#/",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#fbfaf6",
+  "theme_color": "#fbfaf6",
+  "icons": [
+    { "src": "./icons/taskdesk-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "./icons/taskdesk-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

@@ -1,0 +1,241 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import express from 'express';
+import multer from 'multer';
+import { rateLimit } from 'express-rate-limit';
+import { openStore } from './store.mjs';
+import { departmentKey, departments, initializeAccounts, installAccounts, publicPerson, writeLock } from './accounts.mjs';
+import { createMedia, describeTitle, installTranscription } from './media.mjs';
+import { createPush, endpointHash, validateSubscription } from './push.mjs';
+
+const env = process.env;
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 'loopback');
+const dataDir = resolve(env.TASKDESK_DATA_DIR || '.taskdesk');
+const filesDir = resolve(dataDir, 'attachments');
+await mkdir(filesDir, { recursive: true, mode: 0o700 });
+const store = await openStore(env, dataDir);
+await initializeAccounts(store, env);
+const api = express.Router();
+const mutate = writeLock();
+const media = createMedia(env, filesDir);
+const frontendOrigin = env.TASKDESK_FRONTEND_ORIGIN || 'https://web-j.escnsoft.com';
+const canRead = (task, person) => person.role === 'manager' || task.assignee === person.id;
+const requiresAction = (task, id) => (task.status === 'review' && task.reviewer === id) ||
+  (task.assignee === id && ['todo', 'returned'].includes(task.status));
+const badgeFor = (tasks, id) => tasks.filter(task => requiresAction(task, id)).length;
+const text = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const fail = (status, message) => Object.assign(new Error(message), { status, public: true });
+const isAppropriateAssignee = account => account?.role === 'employee' && (account.active || env.TASKDESK_ENABLE_DEMO === '1' && !account.phone);
+
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  if (req.get('Origin') === frontendOrigin) {
+    res.set('Access-Control-Allow-Origin', frontendOrigin);
+    res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.vary('Origin');
+  }
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+api.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+api.use(express.json({ limit: '32kb' }));
+api.get('/health', async (req, res) => {
+  await store.ping();
+  res.json({ service: 'taskdesk', status: 'ok', store: store.type, webPush: Boolean(push.publicKey), media: media.kind, asr });
+});
+const { activeSession } = installAccounts(api, store, env, mutate);
+const push = createPush(store, env, async id => badgeFor(await store.list(), id), activeSession);
+const asr = installTranscription(api, env, filesDir);
+
+api.get('/board', async (req, res) => {
+  const person = publicPerson(req.person, true);
+  if (person.mustChange && !req.session.demo) return res.json({ person, binding: req.session.id, tasks: [], people: [], badge: 0 });
+  const tasks = (await store.list()).filter(task => canRead(task, req.person)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const relevant = new Set([person.id]);
+  for (const task of tasks) {
+    [task.assignee, task.creator, task.reviewer, ...task.events.map(event => event.by)].forEach(id => relevant.add(id));
+  }
+  const visible = (await store.accounts()).filter(item => person.role === 'manager' || relevant.has(item.id));
+  const names = departments(visible);
+  const people = visible.map(item => ({ ...publicPerson(item), group: names.get(departmentKey(item.group)) || item.group,
+    active: req.session.demo && !item.phone ? true : item.active }));
+  const bound = (await store.subscriptions(person.id)).some(subscription => subscription.binding === req.session.id);
+  res.json({ person, binding: req.session.id, client: req.session.client, people, groups: [...names.values()],
+    badge: badgeFor(tasks, person.id), pushKey: push.publicKey, pushEnabled: bound, tasks });
+});
+
+function notify(person, title, task) {
+  const eventId = task.id + '-' + task.version;
+  void push.send(person, title, '打开 TaskDesk 查看。', task.id, eventId)
+    .catch(error => console.warn('通知处理失败', error.code || error.name));
+}
+
+async function requireSession(req) {
+  if (!await activeSession(req.session.token)) throw fail(401, '请重新登录工作台');
+}
+
+api.post('/tasks', (req, res, next) => {
+  if (req.person.role !== 'manager') return res.status(403).json({ error: '当前身份不能派单' });
+  next();
+}, media.upload, async (req, res, next) => {
+  let task;
+  try {
+    const title = text(req.body?.title, 100);
+    const description = text(req.body?.description, 2000);
+    const assignee = text(req.body?.assignee, 36);
+    const due = text(req.body?.due, 16);
+    const clientId = text(req.body?.id, 36);
+    if ((!description && !req.files?.length) || !assignee || (clientId && !uuid.test(clientId)) ||
+        (due && (!/^\d{4}-\d{2}-\d{2}$/.test(due) || !Number.isFinite(Date.parse(due)) || new Date(due).toISOString().slice(0, 10) !== due))) {
+      throw fail(400, '请选择执行人，并填写任务内容或添加附件');
+    }
+    const id = clientId || randomUUID();
+    const existing = await store.get(id);
+    if (existing) {
+      await media.discard(req);
+      if (existing.creator !== req.person.id) throw fail(409, '请重新新建任务');
+      return res.json({ task: existing });
+    }
+    if (!isAppropriateAssignee(await store.account(assignee))) throw fail(400, '请选择在岗员工');
+    const attachments = await media.commit(req);
+    const saved = await mutate(async () => {
+      await requireSession(req);
+      const existing = await store.get(id);
+      if (existing) return { existing };
+      if (!isAppropriateAssignee(await store.account(assignee))) throw fail(400, '请选择在岗员工');
+      const now = new Date().toISOString();
+      task = {
+        id, title: title || describeTitle(description) || '附件任务', description, assignee,
+        reviewer: req.person.id, creator: req.person.id, due, status: 'todo', version: 1, updatedAt: now, attachments,
+        events: [{ kind: 'created', by: req.person.id, at: now, text: '', attachments: [] }],
+      };
+      await store.insert(task);
+      return {};
+    });
+    if (saved.existing) {
+      await media.discard(req);
+      if (saved.existing.creator !== req.person.id) throw fail(409, '请重新新建任务');
+      return res.json({ task: saved.existing });
+    }
+  } catch (error) {
+    await media.discard(req);
+    return next(error);
+  }
+  notify(task.assignee, '你有一条新任务', task);
+  res.status(201).json({ task });
+});
+
+const transitions = {
+  start: { from: ['todo', 'returned', 'blocked'], to: 'doing', actor: 'assignee' },
+  block: { from: ['todo', 'doing', 'returned'], to: 'blocked', actor: 'assignee', note: true, notice: ['creator', '有任务需要你跟进'] },
+  reply: { from: ['blocked'], to: 'blocked', actor: 'creator', note: true, notice: ['assignee', '发起人补充了任务说明'] },
+  submit: { from: ['todo', 'doing', 'blocked', 'returned'], to: 'review', actor: 'assignee', note: true, notice: ['reviewer', '有新任务待你确认'] },
+  approve: { from: ['review'], to: 'done', actor: 'reviewer', notice: ['assignee', '你的任务已确认完成'] },
+  return: { from: ['review'], to: 'returned', actor: 'reviewer', note: true, notice: ['assignee', '一项任务被退回，待你修改'] },
+  assign: { from: ['todo', 'doing', 'blocked', 'returned', 'review'], to: 'todo', actor: 'manager', notice: ['assignee', '你有一条转派任务'] },
+};
+
+function validateAction(task, person, version, action) {
+  if (!task || !canRead(task, person)) throw fail(404, '未找到任务');
+  if (!action?.from.includes(task.status) || task.version !== version) throw fail(409, '任务已更新，请刷新后重试');
+  if (action.actor === 'manager' ? person.role !== 'manager' : task[action.actor] !== person.id) {
+    throw fail(403, '当前账号不能操作这项任务');
+  }
+}
+
+api.post('/tasks/:id/actions', media.upload, async (req, res, next) => {
+  let task;
+  const kind = text(req.body?.kind, 20);
+  const action = Object.hasOwn(transitions, kind) ? transitions[kind] : undefined;
+  const version = Number(req.body?.version);
+  const note = text(req.body?.note, 2000);
+  try {
+    validateAction(await store.get(req.params.id), req.person, version, action);
+    if (action.note && !note && !req.files?.length) throw fail(400, '请填写说明或添加附件');
+    const attachments = await media.commit(req);
+    await mutate(async () => {
+      await requireSession(req);
+      const previous = await store.get(req.params.id);
+      validateAction(previous, req.person, version, action);
+      let assignee = previous.assignee;
+      let message = note;
+      if (kind === 'assign') {
+        const recipient = await store.account(text(req.body?.assignee, 36));
+        if (!isAppropriateAssignee(recipient) || recipient.id === assignee) throw fail(400, '请选择另一位在岗员工');
+        assignee = recipient.id;
+        message = '转派给' + recipient.name;
+      }
+      const now = new Date().toISOString();
+      task = {
+        ...previous, assignee, version: previous.version + 1, status: action.to, updatedAt: now,
+        events: [...previous.events, { kind, by: req.person.id, at: now, text: message, attachments }],
+      };
+      if (!await store.save(task)) throw fail(409, '任务已更新，请刷新后重试');
+    });
+  } catch (error) {
+    await media.discard(req);
+    return next(error);
+  }
+  if (action.notice) notify(task[action.notice[0]], action.notice[1], task);
+  res.json({ task });
+});
+
+api.get('/tasks/:id/files/:fileId', async (req, res) => {
+  const task = await store.get(req.params.id);
+  if (!task || !canRead(task, req.person)) return res.status(404).json({ error: '找不到附件' });
+  const file = [...task.attachments, ...task.events.flatMap(event => event.attachments)].find(item => item.id === req.params.fileId);
+  if (!file) return res.status(404).json({ error: '找不到附件' });
+  return media.deliver(file, req, res);
+});
+
+api.post('/push/subscribe', async (req, res) => {
+  if (!push.publicKey) return res.status(503).json({ error: '当前尚未配置 Web Push' });
+  if (!validateSubscription(req.body)) return res.status(400).json({ error: '当前浏览器的推送订阅不可用' });
+  const { endpoint, keys } = req.body;
+  await mutate(async () => {
+    await requireSession(req);
+    const hash = endpointHash(endpoint);
+    const previous = await store.subscription(hash);
+    if (previous && previous.binding !== req.session.id && await activeSession(previous.token)) {
+      throw fail(409, '此设备仍绑定了其他账号，请先退出该账号');
+    }
+    await store.subscribe({ hash, person: req.person.id, binding: req.session.id, token: req.session.token,
+      subscription: { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } } });
+  });
+  res.sendStatus(204);
+});
+api.post('/push/test', rateLimit({
+  windowMs: 60_000, limit: 5, keyGenerator: req => req.person.id,
+  message: { error: '测试次数过多，请稍后再试' },
+}), async (req, res) => {
+  const result = await push.send(req.person.id, 'TaskDesk 测试通知', '打开 TaskDesk 查看。', null, randomUUID(), req.session.id);
+  if (!result.sent) return res.status(502).json({ error: '推送服务未接受测试，请重新开启通知' });
+  res.json(result);
+});
+
+app.use('/taskdesk-api', api);
+app.get('/', (req, res) => res.redirect('/taskdesk/'));
+app.use('/taskdesk', express.static(resolve('web'), { maxAge: 0 }));
+app.use(api);
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  if (error instanceof multer.MulterError) return res.status(400).json({ error: '最多 3 个附件，每个不超过 15 MB' });
+  if (error.public || error.message === '不支持该图片、音频或视频格式' || error.message === '附件上传失败，请重试') {
+    return res.status(error.status || 400).json({ error: error.message });
+  }
+  if ([400, 413].includes(error.status)) return res.status(error.status).json({ error: '请求格式或大小有误' });
+  console.error('TaskDesk 请求失败', error.code || error.name);
+  res.status(500).json({ error: '服务暂时不可用，请稍后重试' });
+});
+const port = Number(env.TASKDESK_PORT || 3412);
+const server = app.listen(port, '127.0.0.1', () => {
+  console.log('TaskDesk http://127.0.0.1:' + server.address().port + '/taskdesk/ (' + store.type + ')');
+});

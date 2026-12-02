@@ -1,0 +1,13 @@
+[Unit]
+Description=Start TaskDesk API in PM2
+Wants=pm2-root.service
+After=pm2-root.service mysql.service mysqld.service
+
+[Service]
+Type=oneshot
+Environment=PM2_HOME=/root/.pm2
+ExecStart=/usr/bin/pm2 startOrRestart /data/app/taskdesk/ecosystem.config.cjs --only taskdesk-api
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
