@@ -1,5 +1,6 @@
 import { optimizeImage } from './lossless.js';
 import { readUpdates } from './task-stream.js';
+import { startVersionChecks, restoreVersionDraft } from './version.js';
 import { openImageViewer } from './image-viewer.js';
 
 const root = document.querySelector('#app');
@@ -26,6 +27,7 @@ let taskLive;
 let recorder;
 let pressing;
 let pendingForm;
+let composingField;
 let toastTimer;
 let renderVersion = 0;
 let routeKey;
@@ -951,6 +953,8 @@ root.addEventListener('input', event => {
     if (follow) scrollChat();
   }
 });
+root.addEventListener('compositionstart', event => { composingField = event.target; });
+root.addEventListener('compositionend', event => { if (composingField === event.target) composingField = undefined; });
 root.addEventListener('change', event => {
   const field = event.target;
   if (field.type === 'file') {
@@ -1285,11 +1289,32 @@ if (window.visualViewport) {
   resize();
 }
 
+function updateDraftSnapshot() {
+  const drafts = [newDraft, actionDraft];
+  if (pendingForm || recorder || pressing || composingField?.isConnected ||
+      drafts.some(value => value.files.some(entry => entry.transcribing || entry.state === 'working'))) return;
+  const [newTask, chat] = drafts.map(({ files, ...fields }) => ({ ...fields,
+    files: files.map(({ file, voice, transcript }) => ({ file, voice, transcript })) }));
+  if (!newTask.files.length && !newTask.description && !newTask.title && !newTask.assignee && !newTask.due &&
+      !chat.files.length && !chat.note && chatKind === 'message') return null;
+  const binding = session?.binding;
+  const path = location.hash;
+  return { binding, path, kind: chatKind, newTask, chat,
+    signature: JSON.stringify([binding, path, chatKind, newTask, chat]),
+    files: [...newTask.files, ...chat.files].map(entry => entry.file) };
+}
+
 try {
   if (session) {
     const user = session;
     await syncBinding({ id: user.binding, person: user.person.id }).catch(() => {});
     await refresh();
+    const restored = session === user ? await restoreVersionDraft(user.binding) : undefined;
+    if (restored && session === user) {
+      newDraft = restored.newTask;
+      actionDraft = restored.chat;
+      chatKind = restored.kind;
+    }
     showRoute();
     if (route() === '/people') await fetchMembers();
     else if (isTrashRoute(route())) await fetchTrash();
@@ -1301,3 +1326,4 @@ try {
   if (error.status === 401) await logout({ remote: false });
   else root.innerHTML = '<main class="login"><p>工作台暂时连不上</p><button class="primary" id="reload">重新加载</button></main>';
 }
+startVersionChecks(updateDraftSnapshot);

@@ -73,7 +73,7 @@ npm start
 
 ## 发布前端
 
-发布脚本读取本机 `.env` 中的 `TASKDESK_COS_SECRET_ID` 和 `TASKDESK_COS_SECRET_KEY`，核对目标前缀归属，把 `web/` 下的静态文件上传到 `taskdesk/`，并最后上传首页。
+发布脚本读取本机 `.env` 中的 `TASKDESK_COS_SECRET_ID` 和 `TASKDESK_COS_SECRET_KEY`，核对目标前缀归属，把 `web/` 下的静态文件上传到 `taskdesk/`。脚本将内容版本写入首页，上传完成后更新 `version.json`。页面在前台每分钟检查一次，发现新版会保留任务草稿和待发送附件，再刷新到新版。正在发送、录音或使用输入法组字时，会在操作结束后更新。
 
 ```powershell
 npm run deploy:web -- --check

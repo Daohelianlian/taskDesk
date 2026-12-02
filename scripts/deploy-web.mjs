@@ -1,5 +1,5 @@
-import { createReadStream } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
 import { extname, join, relative, resolve } from 'node:path';
 import { loadEnvFile } from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -76,17 +76,29 @@ try {
         Body: MarkerBody, CacheControl: 'no-cache',
       });
     }
-    const paths = await files(directory);
-    for (const path of paths.sort((a, b) => Number(a.endsWith('index.html')) - Number(b.endsWith('index.html')))) {
+    const release = createHash('sha256');
+    const objects = [];
+    for (const path of (await files(directory)).sort()) {
       const ContentType = contentTypes[extname(path)];
       if (!ContentType) throw new Error('不能发布未知静态文件：' + relative(directory, path));
       const Key = Prefix + relative(directory, path).replaceAll('\\', '/');
+      const bytes = await readFile(path);
+      release.update(Key).update('\0').update(String(bytes.length)).update('\0').update(bytes);
+      objects.push({ Key, ContentType, bytes });
+    }
+    const version = release.digest('hex').slice(0, 20);
+    const index = Prefix + 'index.html';
+    for (const { Key, ContentType, bytes } of objects.sort((a, b) => Number(a.Key === index) - Number(b.Key === index))) {
+      const Body = Key === index ? Buffer.from(bytes.toString('utf8').replaceAll('__TASKDESK_RELEASE__', version)) : bytes;
       await cos.putObject({
         Bucket, Region, Key, ContentType, CacheControl: 'no-cache',
-        Body: createReadStream(path), ContentLength: (await stat(path)).size,
+        Body, ContentLength: Body.length,
       });
       console.log('已上传 ' + Key);
     }
+    await cos.putObject({ Bucket, Region, Key: Prefix + 'version.json', ContentType: 'application/json',
+      CacheControl: 'no-store', Body: JSON.stringify({ version }) });
+    console.log('前端版本 ' + version);
     console.log('https://web-j.escnsoft.com/taskdesk/#/');
   }
 } catch (error) {
